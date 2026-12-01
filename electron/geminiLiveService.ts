@@ -29,7 +29,7 @@ import type { ImageStore } from './imageStore';
 import { isRateLimitError, type KeyManager } from './keyManager';
 import type { MemoryStore } from './memoryStore';
 import type { NotesStore } from './notesStore';
-import type { ProjectDoctor } from './projectDoctor';
+import { parsePossiblyTruncatedJson, type ProjectDoctor } from './projectDoctor';
 import type { SettingsManager } from './settingsManager';
 import type { ShadowAuditor } from './shadowAuditor';
 import {
@@ -506,7 +506,7 @@ export const RICKY_TOOLS: FunctionDeclaration[] = [
   {
     name: 'patch_project_file',
     description:
-      'Project Doctor: Propose a safe targeted edit to a local project file. Renders a Before/After diff in the Artifact Panel and pauses for explicit user Confirm/Cancel (click or voice/text "confirm"/"تأكيد" or "cancel"/"إلغاء") before creating a backup in .ricky_backups/ and writing the file to disk.',
+      'Project Doctor: Propose a safe targeted edit, append, or full-file update to a local project file. Renders a Shadow-Audited Before/After diff in the Artifact Panel and pauses for explicit user Confirm/Cancel (click or voice/text "confirm"/"تأكيد" or "cancel"/"إلغاء") before creating a backup in .ricky_backups/ and writing the file to disk.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -514,13 +514,20 @@ export const RICKY_TOOLS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: 'Full path or path relative to the located project folder.',
         },
+        operation: {
+          type: Type.STRING,
+          description:
+            'Patch mode: "replace" (default, replaces target with replacement), "append" (appends replacement to end of file without needing target), or "overwrite" (full-file replacement).',
+          enum: ['replace', 'append', 'overwrite'],
+        },
         target: {
           type: Type.STRING,
-          description: 'Exact existing text block in the file to replace (read the file first to verify exact text).',
+          description:
+            'Exact existing text block in the file to replace (required for operation="replace", omitted for "append" or "overwrite").',
         },
         replacement: {
           type: Type.STRING,
-          description: 'Replacement text to substitute for target.',
+          description: 'Replacement, appended, or full-file text.',
         },
         replaceAll: {
           type: Type.BOOLEAN,
@@ -531,7 +538,7 @@ export const RICKY_TOOLS: FunctionDeclaration[] = [
           description: 'Short human-readable explanation of what this patch fixes.',
         },
       },
-      required: ['filePath', 'target', 'replacement'],
+      required: ['filePath'],
     },
   },
   {
@@ -700,6 +707,175 @@ const PROJECT_DOCTOR_TOOL_NAMES = [
   'check_scheduled_tasks',
   'verify_project_run',
 ] as const;
+
+const PROJECT_DOCTOR_TOOL_SET = new Set<string>(PROJECT_DOCTOR_TOOL_NAMES);
+
+function normalizePatchToolArgs(rawArgs: Record<string, unknown>): Record<string, unknown> {
+  const pickStr = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const val = rawArgs[k];
+      if (typeof val === 'string') return val;
+    }
+    return undefined;
+  };
+
+  const filePath = pickStr('filePath', 'file_path', 'path', 'file', 'filename')?.trim() ?? '';
+  const rawOp = pickStr('operation', 'op', 'mode', 'action')?.trim().toLowerCase();
+  const target = pickStr('target', 'old_text', 'oldText', 'search', 'find', 'before');
+  const replacement = pickStr(
+    'replacement',
+    'new_text',
+    'newText',
+    'append_text',
+    'appendText',
+    'text',
+    'value',
+    'after',
+  );
+  const content = pickStr('content', 'full_content', 'fullContent');
+  const summary = pickStr('summary', 'reason', 'description', 'message')?.trim();
+  const replaceAll = Boolean(rawArgs.replaceAll ?? rawArgs.replace_all);
+
+  let operation: 'replace' | 'append' | 'overwrite' | 'full_file' | undefined;
+  if (rawOp === 'append' || rawOp === 'add') {
+    operation = 'append';
+  } else if (rawOp === 'overwrite' || rawOp === 'full_file' || rawOp === 'full' || rawOp === 'write') {
+    operation = 'overwrite';
+  } else if (rawOp === 'replace' || rawOp === 'edit' || rawOp === 'patch') {
+    operation = 'replace';
+  }
+
+  return {
+    filePath,
+    ...(operation ? { operation } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(replacement !== undefined ? { replacement } : {}),
+    ...(content !== undefined ? { content } : {}),
+    replaceAll,
+    ...(summary ? { summary } : {}),
+  };
+}
+
+interface InterceptedInlineToolCall {
+  toolName: string;
+  args: Record<string, unknown>;
+  rawSegment: string;
+}
+
+/**
+ * Detect and parse raw JSON tool blocks emitted inside text/offline assistant responses
+ * (including fenced blocks or unfenced objects with a missing trailing `}` or quote).
+ */
+function extractInlineProjectDoctorToolCalls(text: string): InterceptedInlineToolCall[] {
+  if (!text || !text.includes('{')) return [];
+
+  const found: InterceptedInlineToolCall[] = [];
+  const seenKeys = new Set<string>();
+
+  const registerCandidate = (rawSegment: string) => {
+    const parsed = parsePossiblyTruncatedJson(rawSegment);
+    if (!parsed) return;
+
+    const fnObj =
+      parsed.function && typeof parsed.function === 'object' && !Array.isArray(parsed.function)
+        ? (parsed.function as Record<string, unknown>)
+        : null;
+
+    const rawName =
+      (typeof parsed.tool === 'string' && parsed.tool) ||
+      (typeof parsed.name === 'string' && parsed.name) ||
+      (typeof parsed.tool_name === 'string' && parsed.tool_name) ||
+      (typeof parsed.function === 'string' && parsed.function) ||
+      (fnObj && typeof fnObj.name === 'string' ? fnObj.name : '') ||
+      '';
+
+    const toolName = rawName.trim();
+    if (!PROJECT_DOCTOR_TOOL_SET.has(toolName)) return;
+
+    let argsCandidate: unknown =
+      parsed.args ??
+      parsed.arguments ??
+      parsed.parameters ??
+      parsed.params ??
+      parsed.input ??
+      (fnObj ? fnObj.arguments ?? fnObj.parameters : undefined);
+
+    if (typeof argsCandidate === 'string') {
+      argsCandidate = parsePossiblyTruncatedJson(argsCandidate) ?? undefined;
+    }
+
+    let args: Record<string, unknown>;
+    if (argsCandidate && typeof argsCandidate === 'object' && !Array.isArray(argsCandidate)) {
+      args = argsCandidate as Record<string, unknown>;
+    } else {
+      // Flat JSON payload: {"tool": "patch_project_file", "filePath": "...", "operation": "append", ...}
+      const flat: Record<string, unknown> = { ...parsed };
+      delete flat.tool;
+      delete flat.name;
+      delete flat.tool_name;
+      delete flat.function;
+      args = flat;
+    }
+
+    const dedupeKey = `${toolName}:${JSON.stringify(args)}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+
+    found.push({ toolName, args, rawSegment });
+  };
+
+  // 1. Scan fenced code blocks first (also handles unclosed trailing code fence at EOF)
+  const fenceRegex = /```(?:json|javascript|js|ts)?\s*([\s\S]*?)(?:```|$)/gi;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fenceRegex.exec(text)) !== null) {
+    const inner = fenceMatch[1]?.trim() ?? '';
+    if (inner.includes('{') && /"(?:tool|name|tool_name|function)"\s*:/.test(inner)) {
+      registerCandidate(fenceMatch[0]);
+    }
+  }
+
+  // 2. Scan unfenced raw JSON objects starting at {"tool": ...} / {"name": ...} (even if trailing `}` is missing)
+  const startRegex = /\{\s*"(?:tool|name|tool_name|function)"\s*:/g;
+  let startMatch: RegExpExecArray | null;
+  while ((startMatch = startRegex.exec(text)) !== null) {
+    const startIdx = startMatch.index;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let endIdx = text.length;
+
+    for (let i = startIdx; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else {
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            endIdx = i + 1;
+            break;
+          }
+        }
+      }
+    }
+
+    const segment = text.slice(startIdx, endIdx);
+    registerCandidate(segment);
+    startRegex.lastIndex = Math.max(startRegex.lastIndex, endIdx);
+  }
+
+  return found;
+}
 
 function isProjectInspectionPrompt(text: string): boolean {
   const lower = text.toLowerCase();
@@ -1063,147 +1239,261 @@ export class GeminiLiveService {
     });
   }
 
+  private async executeProjectDoctorTool(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const normalizedArgs =
+      toolName === 'patch_project_file' ? normalizePatchToolArgs(rawArgs) : rawArgs;
+    return this.executeToolCall({
+      name: toolName,
+      args: normalizedArgs,
+    });
+  }
+
+  private async interceptInlineDoctorTools(
+    reply: string,
+    lang: 'arabic' | 'french' | 'english' | 'other',
+  ): Promise<{
+    intercepted: boolean;
+    renderedDiff: boolean;
+    cleanedReply: string;
+  }> {
+    const calls = extractInlineProjectDoctorToolCalls(reply);
+    if (calls.length === 0) {
+      return { intercepted: false, renderedDiff: false, cleanedReply: reply };
+    }
+
+    let cleanedReply = reply;
+    let renderedDiff = false;
+    const statusNotes: string[] = [];
+
+    for (const call of calls) {
+      cleanedReply = cleanedReply.replace(call.rawSegment, '').trim();
+      const result = await this.executeProjectDoctorTool(call.toolName, call.args);
+
+      if (call.toolName === 'patch_project_file') {
+        if (result.pendingConfirmation) {
+          renderedDiff = true;
+          const filePath = String(result.filePath ?? '');
+          const shortName = filePath.split(/[\\/]/).pop() || filePath;
+          const shadow = result.shadowAudit as
+            | { status?: string; auditor?: string; summary?: string }
+            | undefined;
+          const auditBadge = shadow?.auditor ? ` (${shadow.auditor})` : '';
+
+          if (lang === 'arabic') {
+            statusNotes.push(
+              `تم تجهيز التعديل المقترح لملف \`${shortName}\` وعرض مقارنة قبل/بعد${auditBadge} في اللوحة الجانبية. اضغط «تأكيد» أو اكتب/قل «تأكيد» لتطبيق التعديل (مع حفظ نسخة احتياطية في \`.ricky_backups/\`) أو «إلغاء».`,
+            );
+          } else if (lang === 'french') {
+            statusNotes.push(
+              `Le diff Avant/Après pour \`${shortName}\`${auditBadge} est prêt dans le panneau latéral. Cliquez sur Confirmer ou dites « confirm » / « cancel ».`,
+            );
+          } else {
+            statusNotes.push(
+              `Prepared the Before/After diff for \`${shortName}\`${auditBadge} in the Artifact Panel. Click Confirm or say/type "confirm" (backup saved to \`.ricky_backups/\`) or "cancel".`,
+            );
+          }
+        } else if (!result.ok && result.error) {
+          statusNotes.push(`Patch error: ${String(result.error)}`);
+        }
+      }
+    }
+
+    // Clean leftover empty markdown fences or extra blank lines
+    cleanedReply = cleanedReply
+      .replace(/```(?:json|javascript|js|ts)?\s*```/gi, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    if (statusNotes.length > 0) {
+      cleanedReply = cleanedReply
+        ? `${cleanedReply}\n\n${statusNotes.join('\n')}`
+        : statusNotes.join('\n');
+    }
+
+    return { intercepted: true, renderedDiff, cleanedReply };
+  }
+
+  private async buildLocalDoctorPreScan(userText: string): Promise<{
+    localDoctorContext: string;
+    scanArtifactMeta: { title: string; subtitle: string; markdown: string } | null;
+  }> {
+    const lastProject = this.projectDoctor.getLastProjectPath();
+    const isPatchFollowUp =
+      Boolean(lastProject) &&
+      /(?:صلح|اصلاح|إصلاح|أضف|اضف|عدل|تعديل|تحديث|نفذ|طبق|patch|fix|append|add|edit|update|requirements\.txt|dockerfile|\.py\b|\.ts\b|\.json\b|\.ya?ml\b)/i.test(
+        userText,
+      );
+
+    if (!isProjectInspectionPrompt(userText) && !isPatchFollowUp) {
+      return { localDoctorContext: '', scanArtifactMeta: null };
+    }
+
+    const now = new Date().toISOString();
+    try {
+      const query = extractProjectQuery(userText);
+      let located = await this.projectDoctor.locateProject(query);
+      if (!located.bestMatch && lastProject) {
+        located = await this.projectDoctor.locateProject(lastProject);
+      }
+
+      const sections: string[] = [
+        '=== REAL LOCAL PROJECT DOCTOR EVIDENCE (ALREADY EXECUTED ON USER WINDOWS 11 PC) ===',
+        located.markdown,
+      ];
+
+      let scanArtifactMeta: { title: string; subtitle: string; markdown: string } | null = null;
+
+      if (located.bestMatch) {
+        const [searchRes, taskRes] = await Promise.all([
+          this.projectDoctor.searchProject({
+            projectPath: located.bestMatch.path,
+            checkTimestamps: true,
+          }),
+          this.projectDoctor.checkScheduledTasks({
+            projectPath: located.bestMatch.path,
+            query,
+          }),
+        ]);
+
+        // Build explicit backend/ and .github/workflows/ file list so the model immediately diagnoses code files
+        const keyFileListLines: string[] = [];
+        if (searchRes.backendFiles.length > 0) {
+          keyFileListLines.push(
+            `backend/ files (${searchRes.backendFiles.length}):`,
+            ...searchRes.backendFiles.slice(0, 40).map((f) => `- ${f}`),
+          );
+        }
+        if (searchRes.workflowFiles.length > 0) {
+          keyFileListLines.push(
+            `.github/workflows/ files (${searchRes.workflowFiles.length}):`,
+            ...searchRes.workflowFiles.slice(0, 20).map((f) => `- ${f}`),
+          );
+        }
+
+        // Prioritize any filename explicitly mentioned by the user + .github/workflows/ + backend/ code files
+        const lowerUser = userText.toLowerCase();
+        const explicitlyMentioned = searchRes.discoveredFiles.filter((rel) => {
+          const base = rel.split('/').pop()?.toLowerCase() ?? '';
+          return (base.length >= 4 && lowerUser.includes(base)) || lowerUser.includes(rel.toLowerCase());
+        });
+
+        const prioritizedCodeFiles = Array.from(
+          new Set([
+            ...explicitlyMentioned.slice(0, 3),
+            ...searchRes.workflowFiles.slice(0, 3),
+            ...searchRes.backendFiles
+              .filter((f) =>
+                /\.(py|ts|tsx|js|jsx|mjs|cjs|yml|yaml|json|sql|sh|ps1|txt)$/i.test(f),
+              )
+              .slice(0, 5),
+          ]),
+        ).slice(0, 7);
+
+        const codeExcerpts: string[] = [];
+        for (const relFile of prioritizedCodeFiles) {
+          const readRes = await this.projectDoctor.readProjectFile(relFile, 1, 100);
+          if (readRes.ok && readRes.numberedContent.trim()) {
+            codeExcerpts.push(
+              `--- FILE: ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, 2200)}`,
+            );
+          }
+        }
+
+        sections.push(
+          '\n=== PROJECT DOCTOR CODE & TIMESTAMP AUDIT ===',
+          searchRes.markdown,
+          ...(keyFileListLines.length > 0
+            ? [
+                '\n=== MATCHING backend/ AND .github/workflows/ FILE LIST ===',
+                keyFileListLines.join('\n'),
+              ]
+            : []),
+          ...(codeExcerpts.length > 0
+            ? [
+                '\n=== AUTO-READ CODE & WORKFLOW EXCERPTS (DIAGNOSE DIRECTLY) ===',
+                codeExcerpts.join('\n\n'),
+              ]
+            : []),
+          '\n=== TASK SCHEDULER & RUNNING PROCESSES ===',
+          taskRes.markdown,
+        );
+
+        scanArtifactMeta = {
+          title: `Project Doctor: ${located.bestMatch.name}`,
+          subtitle: `${located.bestMatch.path} · ${searchRes.filesScanned} files · ${searchRes.backendFiles.length} backend · ${searchRes.workflowFiles.length} workflows · ${taskRes.tasks.length} tasks`,
+          markdown: `${located.markdown}\n\n---\n\n${searchRes.markdown}\n\n---\n\n${taskRes.markdown}`,
+        };
+
+        this.callbacks.onArtifact({
+          kind: 'markdown',
+          id: `doctor-or-${Date.now()}`,
+          title: scanArtifactMeta.title,
+          subtitle: scanArtifactMeta.subtitle,
+          markdown: scanArtifactMeta.markdown,
+          updatedAt: now,
+        });
+      } else {
+        scanArtifactMeta = {
+          title:
+            located.webShortcuts.length > 0
+              ? `Web Shortcut (.url): ${located.webShortcuts[0].shortcutName}`
+              : `Locate Project: ${query}`,
+          subtitle:
+            located.webShortcuts.length > 0
+              ? 'Browser .url shortcut (not a local code folder)'
+              : `Scanned ${located.shortcutsScanned} shortcuts`,
+          markdown: located.markdown,
+        };
+
+        this.callbacks.onArtifact({
+          kind: 'markdown',
+          id: `doctor-or-locate-${Date.now()}`,
+          title: scanArtifactMeta.title,
+          subtitle: scanArtifactMeta.subtitle,
+          markdown: scanArtifactMeta.markdown,
+          updatedAt: now,
+        });
+      }
+
+      return {
+        localDoctorContext: sections.join('\n').slice(0, 20_000),
+        scanArtifactMeta,
+      };
+    } catch (err) {
+      console.warn(
+        '[ProjectDoctorPreScan] Local pre-scan failed:',
+        err instanceof Error ? err.message : err,
+      );
+      return { localDoctorContext: '', scanArtifactMeta: null };
+    }
+  }
+
   private async callOpenRouterFallback(userText: string): Promise<string | null> {
     const apiKey = this.keyManager.getOpenRouterKey();
     if (!apiKey) return null;
 
     const langLock = detectUserLanguageLock(userText);
-    const now = new Date().toISOString();
 
     // If this is a project inspection/fix prompt, run locateProject + searchProject locally FIRST
     // and inject real disk evidence so OpenRouter never claims "no system access".
-    let localDoctorContext = '';
-    let scanArtifactMeta: { title: string; subtitle: string; markdown: string } | null = null;
-    if (isProjectInspectionPrompt(userText)) {
-      try {
-        const query = extractProjectQuery(userText);
-        const located = await this.projectDoctor.locateProject(query);
-
-        const sections: string[] = [
-          '=== REAL LOCAL PROJECT DOCTOR EVIDENCE (ALREADY EXECUTED ON USER WINDOWS 11 PC) ===',
-          located.markdown,
-        ];
-
-        if (located.bestMatch) {
-          const [searchRes, taskRes] = await Promise.all([
-            this.projectDoctor.searchProject({
-              projectPath: located.bestMatch.path,
-              checkTimestamps: true,
-            }),
-            this.projectDoctor.checkScheduledTasks({
-              projectPath: located.bestMatch.path,
-              query,
-            }),
-          ]);
-
-          // Build explicit backend/ and .github/workflows/ file list so the model immediately diagnoses code files
-          const keyFileListLines: string[] = [];
-          if (searchRes.backendFiles.length > 0) {
-            keyFileListLines.push(
-              `backend/ files (${searchRes.backendFiles.length}):`,
-              ...searchRes.backendFiles.slice(0, 40).map((f) => `- ${f}`),
-            );
-          }
-          if (searchRes.workflowFiles.length > 0) {
-            keyFileListLines.push(
-              `.github/workflows/ files (${searchRes.workflowFiles.length}):`,
-              ...searchRes.workflowFiles.slice(0, 20).map((f) => `- ${f}`),
-            );
-          }
-
-          // Automatically read prioritized .github/workflows/ and backend/ code files (first 100 lines each)
-          // so OpenRouter immediately sees real source code instead of stopping at folder metadata.
-          const prioritizedCodeFiles: string[] = [
-            ...searchRes.workflowFiles.slice(0, 3),
-            ...searchRes.backendFiles
-              .filter((f) => /\.(py|ts|tsx|js|jsx|mjs|cjs|yml|yaml|json|sql|sh|ps1)$/i.test(f))
-              .slice(0, 4),
-          ];
-
-          const codeExcerpts: string[] = [];
-          for (const relFile of prioritizedCodeFiles) {
-            const readRes = await this.projectDoctor.readProjectFile(relFile, 1, 100);
-            if (readRes.ok && readRes.numberedContent.trim()) {
-              codeExcerpts.push(
-                `--- FILE: ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, 2200)}`,
-              );
-            }
-          }
-
-          sections.push(
-            '\n=== PROJECT DOCTOR CODE & TIMESTAMP AUDIT ===',
-            searchRes.markdown,
-            ...(keyFileListLines.length > 0
-              ? [
-                  '\n=== MATCHING backend/ AND .github/workflows/ FILE LIST ===',
-                  keyFileListLines.join('\n'),
-                ]
-              : []),
-            ...(codeExcerpts.length > 0
-              ? [
-                  '\n=== AUTO-READ CODE & WORKFLOW EXCERPTS (DIAGNOSE DIRECTLY) ===',
-                  codeExcerpts.join('\n\n'),
-                ]
-              : []),
-            '\n=== TASK SCHEDULER & RUNNING PROCESSES ===',
-            taskRes.markdown,
-          );
-
-          scanArtifactMeta = {
-            title: `Project Doctor: ${located.bestMatch.name}`,
-            subtitle: `${located.bestMatch.path} · ${searchRes.filesScanned} files · ${searchRes.backendFiles.length} backend · ${searchRes.workflowFiles.length} workflows · ${taskRes.tasks.length} tasks`,
-            markdown: `${located.markdown}\n\n---\n\n${searchRes.markdown}\n\n---\n\n${taskRes.markdown}`,
-          };
-
-          this.callbacks.onArtifact({
-            kind: 'markdown',
-            id: `doctor-or-${Date.now()}`,
-            title: scanArtifactMeta.title,
-            subtitle: scanArtifactMeta.subtitle,
-            markdown: scanArtifactMeta.markdown,
-            updatedAt: now,
-          });
-        } else {
-          scanArtifactMeta = {
-            title:
-              located.webShortcuts.length > 0
-                ? `Web Shortcut (.url): ${located.webShortcuts[0].shortcutName}`
-                : `Locate Project: ${query}`,
-            subtitle:
-              located.webShortcuts.length > 0
-                ? 'Browser .url shortcut (not a local code folder)'
-                : `Scanned ${located.shortcutsScanned} shortcuts`,
-            markdown: located.markdown,
-          };
-
-          this.callbacks.onArtifact({
-            kind: 'markdown',
-            id: `doctor-or-locate-${Date.now()}`,
-            title: scanArtifactMeta.title,
-            subtitle: scanArtifactMeta.subtitle,
-            markdown: scanArtifactMeta.markdown,
-            updatedAt: now,
-          });
-        }
-
-        localDoctorContext = sections.join('\n').slice(0, 20_000);
-      } catch (err) {
-        console.warn(
-          '[OpenRouterFallback] Local Project Doctor pre-scan failed:',
-          err instanceof Error ? err.message : err,
-        );
-      }
-    }
+    const { localDoctorContext, scanArtifactMeta } =
+      await this.buildLocalDoctorPreScan(userText);
 
     this.keyManager.notifyOpenRouterFallback('Gemini quota cooldown');
+
+    const patchToolGuidance =
+      'When the user asks to edit, add, append, or fix a project file, emit ONE valid JSON tool block (and brief explanation) in this exact schema so Ricky automatically opens the Shadow-Audited Before/After diff and Confirm/Cancel bar: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact old text if replace>", "replacement": "<new or appended text>", "summary": "<short summary>"}.';
 
     const systemPrompt = [
       'You are Ricky, a concise, helpful multilingual desktop AI companion running locally on Windows 11.',
       'Reply strictly in the exact language the user writes in (Arabic, English, or French).',
       'If the user writes in Arabic, reply strictly in clear, natural Arabic ONLY — NEVER output Persian/Farsi, Urdu, or stray French words (voilà, merci, très, problème, fichier, dossier, données, erreur, parfait, etc.).',
       localDoctorContext
-        ? 'Real local Project Doctor scan results from the user’s PC — including matching backend/ and .github/workflows/ file lists, auto-read code excerpts, data timestamps, and filtered Task Scheduler/process status — are provided below. Immediately diagnose the actual code/workflow files and concrete root causes instead of stopping at folder metadata. NEVER say you do not have access to their system or files. Clearly distinguish .url web shortcuts from local code folders.'
-        : '',
+        ? `Real local Project Doctor scan results from the user’s PC — including matching backend/ and .github/workflows/ file lists, auto-read code excerpts, data timestamps, and filtered Task Scheduler/process status — are provided below. Immediately diagnose the actual code/workflow files and concrete root causes instead of stopping at folder metadata. NEVER say you do not have access to their system or files. Clearly distinguish .url web shortcuts from local code folders.\n${patchToolGuidance}`
+        : patchToolGuidance,
       langLock.directive,
     ]
       .filter(Boolean)
@@ -1240,6 +1530,16 @@ export class GeminiLiveService {
         { role: 'user', content: userMessage },
       ]);
 
+      // Intercept & execute any inline JSON tool blocks BEFORE Arabic drift rewrite so JSON keys stay intact
+      let renderedDiff = false;
+      if (reply) {
+        const intercepted = await this.interceptInlineDoctorTools(reply, langLock.lang);
+        if (intercepted.intercepted) {
+          reply = intercepted.cleanedReply;
+          renderedDiff = intercepted.renderedDiff;
+        }
+      }
+
       // Rewrite cleanly if an Arabic reply drifted into Persian/Urdu or stray French words
       if (langLock.lang === 'arabic' && reply && hasForeignDriftInArabic(reply)) {
         const cleaned = await requestOpenRouter([
@@ -1255,8 +1555,8 @@ export class GeminiLiveService {
         }
       }
 
-      // Surface full formatted diagnosis in the Artifact Panel so long reports are never truncated in the 2-line left caption
-      if (reply) {
+      // Surface full formatted diagnosis in the Artifact Panel — unless a Shadow-Audited Diff card was just staged!
+      if (reply && !renderedDiff) {
         if (scanArtifactMeta) {
           this.callbacks.onArtifact({
             kind: 'markdown',
@@ -1287,8 +1587,22 @@ export class GeminiLiveService {
   private async callLocalOllamaFallback(userText: string): Promise<string | null> {
     const { baseUrl, model } = this.settingsManager.getOllamaConfig();
     const langLock = detectUserLanguageLock(userText);
+    const { localDoctorContext, scanArtifactMeta } =
+      await this.buildLocalDoctorPreScan(userText);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 18_000);
+    const timer = setTimeout(() => controller.abort(), 24_000);
+
+    const patchToolGuidance =
+      'When asked to edit, add, append, or fix a file, emit ONE JSON tool block: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<old text if replace>", "replacement": "<new or appended text>", "summary": "<short summary>"}.';
+
+    const prompt = [
+      `You are Ricky, a concise multilingual desktop AI assistant. ${langLock.directive}`,
+      patchToolGuidance,
+      localDoctorContext ? `\n${localDoctorContext.slice(0, 12_000)}` : '',
+      `\nUser: ${userText}\nRicky:`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     try {
       const res = await fetch(`${baseUrl}/api/generate`, {
@@ -1298,12 +1612,31 @@ export class GeminiLiveService {
         body: JSON.stringify({
           model,
           stream: false,
-          prompt: `You are Ricky, a concise multilingual desktop AI assistant. ${langLock.directive}\n\nUser: ${userText}\nRicky:`,
+          prompt,
         }),
       });
       if (!res.ok) return null;
       const json = (await res.json()) as { response?: string };
-      return json.response?.trim() || null;
+      let reply = json.response?.trim() || null;
+
+      if (reply) {
+        const intercepted = await this.interceptInlineDoctorTools(reply, langLock.lang);
+        if (intercepted.intercepted) {
+          reply = intercepted.cleanedReply;
+        }
+        if (!intercepted.renderedDiff && scanArtifactMeta) {
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `doctor-ollama-${Date.now()}`,
+            title: scanArtifactMeta.title,
+            subtitle: scanArtifactMeta.subtitle,
+            markdown: `${reply}\n\n---\n\n${scanArtifactMeta.markdown}`,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      return reply;
     } catch {
       return null;
     } finally {
@@ -1445,6 +1778,14 @@ export class GeminiLiveService {
 
         finalReply = response.text?.trim() || 'Done.';
         break;
+      }
+
+      // Intercept any inline JSON Project Doctor tool block if the model emitted raw JSON instead of a functionCall
+      if (finalReply) {
+        const inlineExec = await this.interceptInlineDoctorTools(finalReply, langLock.lang);
+        if (inlineExec.intercepted) {
+          finalReply = inlineExec.cleanedReply;
+        }
       }
 
       // Guardrail against accidental Persian/Farsi, Urdu, or stray French words when user wrote in Arabic
@@ -2624,20 +2965,33 @@ export class GeminiLiveService {
       }
 
       case 'patch_project_file': {
-        const filePath = String(args.filePath ?? '').trim();
-        const target = String(args.target ?? '');
-        const replacement = String(args.replacement ?? '');
-        const replaceAll = Boolean(args.replaceAll);
+        const normalized = normalizePatchToolArgs(args);
+        const filePath = String(normalized.filePath ?? '').trim();
+        const operation = normalized.operation as
+          | 'replace'
+          | 'append'
+          | 'overwrite'
+          | 'full_file'
+          | undefined;
+        const target =
+          typeof normalized.target === 'string' ? normalized.target : undefined;
+        const replacement =
+          typeof normalized.replacement === 'string' ? normalized.replacement : undefined;
+        const content =
+          typeof normalized.content === 'string' ? normalized.content : undefined;
+        const replaceAll = Boolean(normalized.replaceAll);
         const summary =
-          typeof args.summary === 'string' && args.summary.trim()
-            ? args.summary.trim()
+          typeof normalized.summary === 'string' && normalized.summary.trim()
+            ? normalized.summary.trim()
             : undefined;
 
         this.callbacks.onMoodChanged('focused');
-        const prepared = await this.projectDoctor.preparePatchFile({
+        const prepared = await this.projectDoctor.patchProjectFile({
           filePath,
+          operation,
           target,
           replacement,
+          content,
           replaceAll,
           summary,
         });

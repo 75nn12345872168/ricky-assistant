@@ -105,6 +105,128 @@ const NOISY_PROCESS_NAMES = new Set([
   'searchhost.exe',
 ]);
 
+/**
+ * Parse a JSON object emitted by text/offline models, auto-healing common truncation and
+ * formatting issues: missing trailing `}` / `]`, unclosed string quotes, trailing commas,
+ * and unescaped Windows path backslashes (e.g. `C:\Users\...`).
+ */
+export function parsePossiblyTruncatedJson(raw: string): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'string') return null;
+
+  let candidate = raw.trim();
+  // Strip optional markdown code fences
+  candidate = candidate
+    .replace(/^```(?:json|javascript|js|ts)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const firstBrace = candidate.indexOf('{');
+  if (firstBrace === -1) return null;
+  candidate = candidate.slice(firstBrace);
+
+  const tryParse = (str: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(str);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Continue to repair pass
+    }
+    return null;
+  };
+
+  const direct = tryParse(candidate);
+  if (direct) return direct;
+
+  // Escape invalid Windows backslashes inside string literals and auto-close truncated quotes/braces
+  let repaired = '';
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) {
+        repaired += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        const next = candidate[i + 1];
+        if (!next) {
+          // Dangling backslash right at EOF inside a truncated string
+          continue;
+        }
+        if (/["\\/bfnrtu]/.test(next)) {
+          repaired += ch;
+          escaped = true;
+        } else {
+          // Unescaped Windows path separator like \U or \a -> escape it
+          repaired += '\\\\';
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        repaired += ch;
+        continue;
+      }
+      if (ch === '\n') {
+        repaired += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        continue;
+      }
+      repaired += ch;
+    } else {
+      if (ch === '"') {
+        inString = true;
+        repaired += ch;
+      } else if (ch === '{') {
+        stack.push('}');
+        repaired += ch;
+      } else if (ch === '[') {
+        stack.push(']');
+        repaired += ch;
+      } else if (ch === '}' || ch === ']') {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) {
+          stack.pop();
+        }
+        repaired += ch;
+        if (stack.length === 0) {
+          break;
+        }
+      } else {
+        repaired += ch;
+      }
+    }
+  }
+
+  if (inString) {
+    repaired += '"';
+  }
+
+  // Clean dangling trailing punctuation before closing open brackets/braces
+  repaired = repaired.replace(/,\s*([}\]])/g, '$1').replace(/,\s*$/, '');
+  // If truncated right after `"key":`, fill null so JSON stays valid
+  if (/:\s*$/.test(repaired)) {
+    repaired += 'null';
+  }
+  while (stack.length > 0) {
+    repaired += stack.pop();
+  }
+
+  const healed = tryParse(repaired);
+  if (healed) return healed;
+
+  // Retry after trimming trailing incomplete key-value fragment before closing braces
+  const trimmedTail = repaired.replace(/,\s*"[^"]*"\s*(?::\s*[^,}\]]*)?([}\]]+)$/, '$1');
+  return tryParse(trimmedTail);
+}
+
 // Dot-directories that contain important project config/CI workflows and MUST be scanned
 const ALLOWED_DOT_DIRS = new Set(['.github']);
 
@@ -1605,16 +1727,30 @@ export class ProjectDoctor {
     };
   }
 
+  public async patchProjectFile(params: {
+    filePath: string;
+    target?: string;
+    replacement?: string;
+    content?: string;
+    operation?: 'replace' | 'append' | 'overwrite' | 'full_file';
+    replaceAll?: boolean;
+    summary?: string;
+  }): Promise<PreparedFilePatch> {
+    return this.preparePatchFile(params);
+  }
+
   public async preparePatchFile(params: {
     filePath: string;
-    target: string;
-    replacement: string;
+    target?: string;
+    replacement?: string;
+    content?: string;
+    operation?: 'replace' | 'append' | 'overwrite' | 'full_file';
     replaceAll?: boolean;
     summary?: string;
   }): Promise<PreparedFilePatch> {
     const cleaned = stripWrappingQuotes(params.filePath);
     const baseDir = this.lastProjectPath ?? this.defaultWorkspaceRoot;
-    const resolvedPath = cleaned
+    let resolvedPath = cleaned
       ? isAbsolute(cleaned)
         ? resolve(cleaned)
         : resolve(baseDir, cleaned)
@@ -1636,7 +1772,35 @@ export class ProjectDoctor {
     });
 
     if (!cleaned) return fail('filePath is required.');
-    if (!params.target) return fail('target text to replace cannot be empty.');
+
+    // Determine effective operation mode: 'append', 'overwrite'/'full_file', or 'replace'
+    const rawOp = (params.operation ?? '').toLowerCase().trim();
+    const targetText = typeof params.target === 'string' ? params.target : '';
+    const replacementText =
+      typeof params.replacement === 'string'
+        ? params.replacement
+        : typeof params.content === 'string'
+          ? params.content
+          : '';
+    const effectiveOp: 'replace' | 'append' | 'overwrite' =
+      rawOp === 'append'
+        ? 'append'
+        : rawOp === 'overwrite' || rawOp === 'full_file' || rawOp === 'full' || rawOp === 'write'
+          ? 'overwrite'
+          : !targetText && typeof params.content === 'string' && params.content.length > 0
+            ? 'overwrite'
+            : !targetText && replacementText.length > 0
+              ? 'append'
+              : 'replace';
+
+    if (effectiveOp === 'replace' && !targetText) {
+      return fail(
+        'target text to replace cannot be empty (or pass operation: "append" / "overwrite").',
+      );
+    }
+    if ((effectiveOp === 'append' || effectiveOp === 'overwrite') && !replacementText) {
+      return fail(`replacement/content text cannot be empty for operation "${effectiveOp}".`);
+    }
 
     const lowerName = basename(resolvedPath).toLowerCase();
     if (lowerName === '.env' || lowerName.startsWith('.env.')) {
@@ -1645,7 +1809,25 @@ export class ProjectDoctor {
 
     let originalContent: string;
     try {
-      const st = await stat(resolvedPath);
+      let st = await stat(resolvedPath).catch(() => null);
+      // Fallback: if model passed only a basename like "requirements.txt" inside a subfolder, locate it inside baseDir
+      if (!st && !isAbsolute(cleaned) && this.lastProjectPath) {
+        const search = await this.searchProject({
+          projectPath: this.lastProjectPath,
+          checkTimestamps: false,
+        });
+        const normTargetRel = cleaned.replace(/\\/g, '/').toLowerCase();
+        const foundRel = search.discoveredFiles.find(
+          (f) =>
+            f.toLowerCase() === normTargetRel ||
+            f.toLowerCase().endsWith(`/${normTargetRel}`),
+        );
+        if (foundRel) {
+          resolvedPath = resolve(this.lastProjectPath, foundRel);
+          st = await stat(resolvedPath).catch(() => null);
+        }
+      }
+      if (!st) return fail(`File not found: ${resolvedPath}`);
       if (!st.isFile()) return fail('Target path is not a regular file.');
       if (st.size > 2 * 1024 * 1024) return fail('Target file exceeds 2 MB safety limit.');
       originalContent = await readFile(resolvedPath, 'utf-8');
@@ -1655,41 +1837,77 @@ export class ProjectDoctor {
 
     const usesCrlf = originalContent.includes('\r\n');
     const normOriginal = originalContent.replace(/\r\n/g, '\n');
-    const normTarget = params.target.replace(/\r\n/g, '\n');
-    const normReplacement = params.replacement.replace(/\r\n/g, '\n');
+    const normTarget = targetText.replace(/\r\n/g, '\n');
+    const normReplacement = replacementText.replace(/\r\n/g, '\n');
 
-    const firstIdx = normOriginal.indexOf(normTarget);
-    if (firstIdx === -1) {
-      return fail(
-        'Exact target text was not found in the file. Read the file first with read_project_file to verify exact lines.',
-      );
-    }
-
-    // Count occurrences and apply replacement
-    let matchCount = 0;
+    let matchCount = 1;
     let normUpdated: string;
-    if (params.replaceAll) {
-      const parts = normOriginal.split(normTarget);
-      matchCount = parts.length - 1;
-      normUpdated = parts.join(normReplacement);
+    let startLine = 1;
+    let ctxBeforeStart = 0;
+    let ctxBeforeEnd = 0;
+    let ctxAfterEnd = 0;
+
+    const origLines = normOriginal.split('\n');
+
+    if (effectiveOp === 'append') {
+      const trimmedAddition = normReplacement.replace(/^\n+/, '');
+      const sep =
+        normOriginal.length === 0 ? '' : normOriginal.endsWith('\n') ? '' : '\n';
+      const trailingNl =
+        normOriginal.endsWith('\n') && !trimmedAddition.endsWith('\n') ? '\n' : '';
+      normUpdated = `${normOriginal}${sep}${trimmedAddition}${trailingNl}`;
+
+      const newLines = normUpdated.split('\n');
+      const nonEmptyOrigCount =
+        origLines.length > 0 && origLines[origLines.length - 1] === ''
+          ? origLines.length - 1
+          : origLines.length;
+      startLine = Math.max(1, nonEmptyOrigCount + 1);
+      ctxBeforeStart = Math.max(0, nonEmptyOrigCount - 5);
+      ctxBeforeEnd = origLines.length;
+      ctxAfterEnd = newLines.length;
+    } else if (effectiveOp === 'overwrite') {
+      normUpdated = normReplacement;
+      const newLines = normUpdated.split('\n');
+      let firstDiffIdx = 0;
+      const minLen = Math.min(origLines.length, newLines.length);
+      while (firstDiffIdx < minLen && origLines[firstDiffIdx] === newLines[firstDiffIdx]) {
+        firstDiffIdx += 1;
+      }
+      startLine = firstDiffIdx + 1;
+      ctxBeforeStart = Math.max(0, firstDiffIdx - 2);
+      ctxBeforeEnd = Math.min(origLines.length, ctxBeforeStart + 25);
+      ctxAfterEnd = Math.min(newLines.length, ctxBeforeStart + 25);
     } else {
-      matchCount = 1;
-      normUpdated =
-        normOriginal.slice(0, firstIdx) +
-        normReplacement +
-        normOriginal.slice(firstIdx + normTarget.length);
+      const firstIdx = normOriginal.indexOf(normTarget);
+      if (firstIdx === -1) {
+        return fail(
+          'Exact target text was not found in the file. Read the file first with read_project_file to verify exact lines, or use operation: "append" / "overwrite".',
+        );
+      }
+
+      if (params.replaceAll) {
+        const parts = normOriginal.split(normTarget);
+        matchCount = parts.length - 1;
+        normUpdated = parts.join(normReplacement);
+      } else {
+        matchCount = 1;
+        normUpdated =
+          normOriginal.slice(0, firstIdx) +
+          normReplacement +
+          normOriginal.slice(firstIdx + normTarget.length);
+      }
+
+      const newLines = normUpdated.split('\n');
+      startLine = normOriginal.slice(0, firstIdx).split('\n').length;
+      const targetLineSpan = normTarget.split('\n').length;
+      const replLineSpan = normReplacement.split('\n').length;
+      ctxBeforeStart = Math.max(0, startLine - 1 - 2);
+      ctxBeforeEnd = Math.min(origLines.length, startLine - 1 + targetLineSpan + 2);
+      ctxAfterEnd = Math.min(newLines.length, startLine - 1 + replLineSpan + 2);
     }
 
-    // Build clean Before / After context snippets around first edit
-    const startLine = normOriginal.slice(0, firstIdx).split('\n').length;
-    const origLines = normOriginal.split('\n');
     const newLines = normUpdated.split('\n');
-    const targetLineSpan = normTarget.split('\n').length;
-    const replLineSpan = normReplacement.split('\n').length;
-
-    const ctxBeforeStart = Math.max(0, startLine - 1 - 2);
-    const ctxBeforeEnd = Math.min(origLines.length, startLine - 1 + targetLineSpan + 2);
-    const ctxAfterEnd = Math.min(newLines.length, startLine - 1 + replLineSpan + 2);
     const padWidth = String(Math.max(ctxBeforeEnd, ctxAfterEnd, 1)).length;
 
     const formatBlock = (lines: string[], fromIdx: number, toIdx: number): string =>
@@ -1712,14 +1930,19 @@ export class ProjectDoctor {
 
     const updatedContent = usesCrlf ? normUpdated.replace(/\n/g, '\r\n') : normUpdated;
 
+    const defaultSummary =
+      effectiveOp === 'append'
+        ? `Append to ${basename(resolvedPath)}`
+        : effectiveOp === 'overwrite'
+          ? `Update full file ${basename(resolvedPath)}`
+          : `Replace ${matchCount} occurrence${matchCount === 1 ? '' : 's'} in ${basename(resolvedPath)}`;
+
     return {
       ok: true,
       filePath: resolvedPath,
       projectRootDir,
       backupPath,
-      summary:
-        params.summary?.trim() ||
-        `Replace ${matchCount} occurrence${matchCount === 1 ? '' : 's'} in ${basename(resolvedPath)}`,
+      summary: params.summary?.trim() || defaultSummary,
       matchCount,
       startLine,
       beforeSnippet,
@@ -1912,9 +2135,10 @@ try {
 `.trim();
 
     try {
+      const encodedScript = Buffer.from(psScript, 'utf16le').toString('base64');
       const { stdout } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript],
         { timeout: 12_000, maxBuffer: 1024 * 1024, windowsHide: true },
       );
 
@@ -2061,7 +2285,24 @@ try {
         markdown: mdLines.join('\n'),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const e = err as {
+        stderr?: string;
+        code?: number | string;
+        killed?: boolean;
+        signal?: string;
+      };
+      const firstStderrLine =
+        typeof e.stderr === 'string'
+          ? e.stderr
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l && !l.startsWith('At line:') && !l.startsWith('+') && !l.startsWith('CategoryInfo'))
+          : undefined;
+      const cleanSummary = e.killed
+        ? 'Windows Task Scheduler query timed out after 12s.'
+        : firstStderrLine
+          ? firstStderrLine.slice(0, 180)
+          : `Windows Task Scheduler query failed (exit code ${e.code ?? e.signal ?? 'unknown'}).`;
       return {
         ok: false,
         query: rawQuery || folderName || 'all',
@@ -2069,8 +2310,8 @@ try {
         tasks: [],
         processes: [],
         issuesFound: 0,
-        markdown: `Failed to query Windows Task Scheduler: ${msg}`,
-        error: msg,
+        markdown: `Task Scheduler query unavailable: ${cleanSummary}`,
+        error: cleanSummary,
       };
     }
   }
