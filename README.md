@@ -67,30 +67,20 @@ flowchart TB
 
 ## Screenshots & Demo Showcase
 
-### 50/50 Split Workspace & Autonomous Project Doctor
+### 1. Main HUD & Built-in Capability Menu
+*Minimalist 50/50 split workspace: Ricky's 60fps animated SVG face, Mini-HUD & Settings controls, and quick-launch Artifact Panel tools.*
 
-```text
-┌─────────────────────────────────────────┬───────────────────────────────────────────────────┐
-│ ● RICKY / Live  [Mini-HUD] [Settings]   │ MARKDOWN   Project Doctor: agriculture-audit      │
-│ [⚡ Pulse: 0 stale · 0 jobs]            │ [Menu] [Notes] [Studio] [History] [+New] [Screen] │
-│                                         ├───────────────────────────────────────────────────┤
-│                                         │ ## Diagnosis & Code Audit                         │
-│                                         │ - Path: C:\Users\...\agriculture-audit            │
-│                 ●   ●                   │ - Key Subfolders: backend/ (6), workflows/ (2)    │
-│                  ───                    │ - Root Cause: missing `tenacity` in requirements  │
-│                                         │                                                   │
-│                                         │ ## Patch: requirements.txt  [✓ Shadow Audited]    │
-│                                         │  Before               │  After                    │
-│                                         │  4 | fastapi          │  4 | fastapi              │
-│  ┌───────────────────────────────────┐  │  5 | uvicorn          │  5 | uvicorn              │
-│  │ 🛡 Confirmation Required          │  │                       │  6 | tenacity>=8.2.0      │
-│  │ Patch requirements.txt · Backup   │  │                                                   │
-│  │ [Confirm · تأكيد] [Cancel · إلغاء]│  │ Backup → .ricky_backups/requirements.txt.*.bak    │
-│  └───────────────────────────────────┘  │                                                   │
-│  [Connect] [Mute] [Artifacts] [CompUse] │                                                   │
-│  [ Type a command in any language...  ] │                                                   │
-└─────────────────────────────────────────┴───────────────────────────────────────────────────┘
-```
+![Ricky Main HUD and Capability Menu](docs/screenshots/main-hud-menu.png)
+
+### 2. Proactive Startup Ops Pulse
+*Automatic background audit across local projects and scheduled OS jobs, surfaced via the clickable top-left `Pulse` pill and detailed Artifact Panel report.*
+
+![Ricky Startup Ops Pulse Report](docs/screenshots/startup-ops-pulse.png)
+
+### 3. Dual-Brain Shadow Auditor, Before/After Diff & 3-Tier Guardrails
+*Every proposed file edit is independently audited (`SHADOW AUDITED`), backed up to `.ricky_backups/`, rendered as a clean Before/After diff, and gated behind bilingual `Confirm · تأكيد` / `Cancel · إلغاء` guardrails.*
+
+![Ricky Shadow-Audited Before/After Diff and Guardrails Banner](docs/screenshots/shadow-audited-diff.png)
 
 ### Try These Workflows Immediately
 
@@ -101,8 +91,6 @@ flowchart TB
 | **Closed-Loop Verification** | *"Verify the project run and check if data is fresh"* | Executes the project's entry/sync script, verifies `STALE → FRESH` transitions, and **auto-rolls back** from `.ricky_backups/` on non-zero exit. |
 | **Floating Mini-HUD** | *"Mini mode"* / *"الوضع المصغر"* | Shrinks to a `320×140` Always-on-Top frameless pill in the bottom-right corner with live lip-sync and one-click expand. |
 | **Mermaid & Image Studio** | *"Draw a sequence diagram for OAuth"* / *"Generate a YouTube thumbnail"* | Renders sanitized Mermaid diagrams or generates numbered thumbnails (`#1`, `#2`, ...) via Gemini Image + Pollinations.ai fallback. |
-
-> *Want to add real desktop screenshots? Drop PNGs into `docs/screenshots/` and link them right here.*
 
 ---
 
