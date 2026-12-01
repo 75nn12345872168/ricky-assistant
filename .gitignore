@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build & Release outputs
+dist/
+dist-electron/
+release/
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Personal local databases, notes, backups & studio media
+data/
+notes/
+.ricky_backups/
+assets/reference.png
+assets/generated/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
