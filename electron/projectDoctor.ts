@@ -90,6 +90,21 @@ const IGNORED_DIRS = new Set([
   'onedrive',
 ]);
 
+// Unrelated browser/system/desktop processes that should NEVER be reported as project processes
+// unless their command line explicitly references the target project path or folder name.
+const NOISY_PROCESS_NAMES = new Set([
+  'msedgewebview2.exe',
+  'svchost.exe',
+  'chatgpt.exe',
+  'codex.exe',
+  'protondrive.exe',
+  'msedge.exe',
+  'chrome.exe',
+  'explorer.exe',
+  'runtimebroker.exe',
+  'searchhost.exe',
+]);
+
 // Dot-directories that contain important project config/CI workflows and MUST be scanned
 const ALLOWED_DOT_DIRS = new Set(['.github']);
 
@@ -340,6 +355,9 @@ export interface SearchProjectResult {
   hits: ProjectSearchHit[];
   dataTimestamps: DataTimestampEntry[];
   errorSignals: ProjectSearchHit[];
+  backendFiles: string[];
+  workflowFiles: string[];
+  discoveredFiles: string[];
   markdown: string;
   error?: string;
 }
@@ -1338,6 +1356,9 @@ export class ProjectDoctor {
           hits: [],
           dataTimestamps: [],
           errorSignals: [],
+          backendFiles: [],
+          workflowFiles: [],
+          discoveredFiles: [],
           markdown: `Path is not a directory: \`${targetDir}\``,
           error: 'Path is not a directory.',
         };
@@ -1352,6 +1373,9 @@ export class ProjectDoctor {
         hits: [],
         dataTimestamps: [],
         errorSignals: [],
+        backendFiles: [],
+        workflowFiles: [],
+        discoveredFiles: [],
         markdown: `Could not open project folder \`${targetDir}\`: ${msg}`,
         error: msg,
       };
@@ -1366,6 +1390,9 @@ export class ProjectDoctor {
     const hits: ProjectSearchHit[] = [];
     const errorSignals: ProjectSearchHit[] = [];
     const dataTimestamps: DataTimestampEntry[] = [];
+    const backendFiles: string[] = [];
+    const workflowFiles: string[] = [];
+    const discoveredFiles: string[] = [];
     let filesScanned = 0;
 
     const ISO_TS_RE =
@@ -1401,6 +1428,16 @@ export class ProjectDoctor {
         if (!entry.isFile()) continue;
         const ext = extname(nameLower);
         const relPath = relative(targetDir, fullPath).replace(/\\/g, '/');
+        const relLower = relPath.toLowerCase();
+
+        if (relLower.startsWith('backend/')) {
+          backendFiles.push(relPath);
+        } else if (relLower.startsWith('.github/workflows/')) {
+          workflowFiles.push(relPath);
+        }
+        if (discoveredFiles.length < 150) {
+          discoveredFiles.push(relPath);
+        }
 
         let fileStat;
         try {
@@ -1491,12 +1528,30 @@ export class ProjectDoctor {
     await walk(targetDir, 0);
 
     dataTimestamps.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    backendFiles.sort((a, b) => a.localeCompare(b));
+    workflowFiles.sort((a, b) => a.localeCompare(b));
 
     const mdLines: string[] = [
       `## Project Doctor: ${basename(targetDir)}`,
       `- **Path**: \`${targetDir}\``,
       `- **Files Scanned**: ${filesScanned}`,
     ];
+
+    if (backendFiles.length > 0 || workflowFiles.length > 0) {
+      mdLines.push('\n### Key Subfolder Files (`backend/` & `.github/workflows/`)');
+      if (backendFiles.length > 0) {
+        mdLines.push(`**backend/ (${backendFiles.length}):**`);
+        for (const f of backendFiles.slice(0, 30)) {
+          mdLines.push(`- \`${f}\``);
+        }
+      }
+      if (workflowFiles.length > 0) {
+        mdLines.push(`**.github/workflows/ (${workflowFiles.length}):**`);
+        for (const f of workflowFiles.slice(0, 20)) {
+          mdLines.push(`- \`${f}\``);
+        }
+      }
+    }
 
     if (query) {
       mdLines.push(`\n### Search Matches for \`${query}\` (${hits.length})`);
@@ -1543,6 +1598,9 @@ export class ProjectDoctor {
       hits,
       dataTimestamps: dataTimestamps.slice(0, 30),
       errorSignals,
+      backendFiles,
+      workflowFiles,
+      discoveredFiles,
       markdown: mdLines.join('\n'),
     };
   }
@@ -1745,10 +1803,32 @@ export class ProjectDoctor {
       ]),
     ).filter((t) => t.length >= 2);
 
+    // Strict references required before allowing noisy browser/system processes to appear
+    const strictProjectRefs = Array.from(
+      new Set(
+        [
+          projectPath ? projectPath.toLowerCase() : '',
+          projectPath ? projectPath.replace(/\\/g, '/').toLowerCase() : '',
+          folderName.length >= 3 ? folderName.toLowerCase() : '',
+          !projectPath && rawQuery.length >= 4 ? rawQuery.toLowerCase() : '',
+        ].filter(Boolean),
+      ),
+    );
+
     const encodedNeedles = Buffer.from(JSON.stringify(needleTokens), 'utf8').toString('base64');
+    const encodedStrictRefs = Buffer.from(JSON.stringify(strictProjectRefs), 'utf8').toString(
+      'base64',
+    );
+    const encodedNoisy = Buffer.from(
+      JSON.stringify(Array.from(NOISY_PROCESS_NAMES)),
+      'utf8',
+    ).toString('base64');
+
     const psScript = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$needles = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedNeedles}')) | ConvertFrom-Json
+$needles = @([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedNeedles}')) | ConvertFrom-Json)
+$strictRefs = @([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedStrictRefs}')) | ConvertFrom-Json)
+$noisyNames = @([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedNoisy}')) | ConvertFrom-Json)
 $tasksOut = @()
 try {
   $allTasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\\Microsoft\\Windows\\*' }
@@ -1761,7 +1841,7 @@ try {
     $hay = ($t.TaskName + ' ' + $t.TaskPath + ' ' + $desc + ' ' + $exec + ' ' + $argStr + ' ' + $workDir).ToLower()
     $matched = ($needles.Count -eq 0)
     foreach ($n in $needles) {
-      if ($hay.Contains([string]$n.ToLower())) { $matched = $true; break }
+      if ($n -and $hay.Contains([string]$n.ToLower())) { $matched = $true; break }
     }
     if (-not $matched) { continue }
     $info = $null
@@ -1790,14 +1870,32 @@ $procsOut = @()
 try {
   $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
   foreach ($p in $procs) {
+    if ($p.ProcessId -eq $PID) { continue }
+    $procName = if ($p.Name) { ([string]$p.Name).ToLower() } else { '' }
     $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }
+    $cmdLower = $cmd.ToLower()
     $exe = if ($p.ExecutablePath) { [string]$p.ExecutablePath } else { '' }
-    $hay = ($p.Name + ' ' + $exe + ' ' + $cmd).ToLower()
+    $isNoisy = $noisyNames -contains $procName
+
     $matched = $false
-    foreach ($n in $needles) {
-      if ($hay.Contains([string]$n.ToLower())) { $matched = $true; break }
+    if ($isNoisy) {
+      # Filter out unrelated browser/system processes unless their command line explicitly references the project path or name
+      foreach ($ref in $strictRefs) {
+        if ($ref -and $cmdLower.Contains([string]$ref)) { $matched = $true; break }
+      }
+    } else {
+      $hay = ($procName + ' ' + $exe + ' ' + $cmd).ToLower()
+      foreach ($ref in $strictRefs) {
+        if ($ref -and $hay.Contains([string]$ref)) { $matched = $true; break }
+      }
+      if (-not $matched -and $strictRefs.Count -eq 0) {
+        foreach ($n in $needles) {
+          if ($n -and $hay.Contains([string]$n.ToLower())) { $matched = $true; break }
+        }
+      }
     }
-    if ($matched -and $p.ProcessId -ne $PID) {
+
+    if ($matched) {
       $procsOut += [PSCustomObject]@{
         pid = [int]$p.ProcessId
         name = [string]$p.Name
@@ -1880,7 +1978,13 @@ try {
           pid: Number(r.pid ?? 0),
           name: String(r.name ?? ''),
           commandLine: String(r.commandLine ?? ''),
-        }));
+        }))
+        .filter((proc) => {
+          const lowerName = proc.name.toLowerCase();
+          if (!NOISY_PROCESS_NAMES.has(lowerName)) return true;
+          const lowerCmd = proc.commandLine.toLowerCase();
+          return strictProjectRefs.some((ref) => ref && lowerCmd.includes(ref));
+        });
 
       const issuesFound = tasks.filter((t) => t.health !== 'healthy').length;
 

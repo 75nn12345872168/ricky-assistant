@@ -703,6 +703,10 @@ const PROJECT_DOCTOR_TOOL_NAMES = [
 
 function isProjectInspectionPrompt(text: string): boolean {
   const lower = text.toLowerCase();
+  // Explicit local Windows path or key project subfolders immediately qualify for Project Doctor
+  if (/[a-zA-Z]:[\\/]/.test(text) || /(?:^|[\s`'"])(?:\.github[\\/]workflows|backend[\\/])/i.test(text)) {
+    return true;
+  }
   // Arabic project/app inspection, debugging, stale data, scheduled tasks, verification, or fixing intent
   if (
     /(?:مشروع|تطبيق|برنامج|مجلد|كود|سورس|ملف(?:ات)?|بيانات(?:ه)?\s*(?:قديم|متوقف|لا تتحدث|مش محدث)|صلح|إصلاح|اصلاح|فحص|افحص|ادخل\s*(?:على|علي)|شوف\s*(?:ليه|ليش|مشروع|تطبيق|ملف|كود|المهام)|دكتور\s*المشاريع|تواريخ\s*(?:الملفات|البيانات)|خطأ\s*في\s*(?:التطبيق|المشروع|الكود)|مهمة\s*مجدولة|المهام\s*المجدولة|جدولة|تاسك|تحقق\s*من|جرب\s*تشغيل|اختبر\s*(?:المشروع|التطبيق))/.test(
@@ -1090,9 +1094,56 @@ export class GeminiLiveService {
               query,
             }),
           ]);
+
+          // Build explicit backend/ and .github/workflows/ file list so the model immediately diagnoses code files
+          const keyFileListLines: string[] = [];
+          if (searchRes.backendFiles.length > 0) {
+            keyFileListLines.push(
+              `backend/ files (${searchRes.backendFiles.length}):`,
+              ...searchRes.backendFiles.slice(0, 40).map((f) => `- ${f}`),
+            );
+          }
+          if (searchRes.workflowFiles.length > 0) {
+            keyFileListLines.push(
+              `.github/workflows/ files (${searchRes.workflowFiles.length}):`,
+              ...searchRes.workflowFiles.slice(0, 20).map((f) => `- ${f}`),
+            );
+          }
+
+          // Automatically read prioritized .github/workflows/ and backend/ code files (first 100 lines each)
+          // so OpenRouter immediately sees real source code instead of stopping at folder metadata.
+          const prioritizedCodeFiles: string[] = [
+            ...searchRes.workflowFiles.slice(0, 3),
+            ...searchRes.backendFiles
+              .filter((f) => /\.(py|ts|tsx|js|jsx|mjs|cjs|yml|yaml|json|sql|sh|ps1)$/i.test(f))
+              .slice(0, 4),
+          ];
+
+          const codeExcerpts: string[] = [];
+          for (const relFile of prioritizedCodeFiles) {
+            const readRes = await this.projectDoctor.readProjectFile(relFile, 1, 100);
+            if (readRes.ok && readRes.numberedContent.trim()) {
+              codeExcerpts.push(
+                `--- FILE: ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, 2200)}`,
+              );
+            }
+          }
+
           sections.push(
             '\n=== PROJECT DOCTOR CODE & TIMESTAMP AUDIT ===',
             searchRes.markdown,
+            ...(keyFileListLines.length > 0
+              ? [
+                  '\n=== MATCHING backend/ AND .github/workflows/ FILE LIST ===',
+                  keyFileListLines.join('\n'),
+                ]
+              : []),
+            ...(codeExcerpts.length > 0
+              ? [
+                  '\n=== AUTO-READ CODE & WORKFLOW EXCERPTS (DIAGNOSE DIRECTLY) ===',
+                  codeExcerpts.join('\n\n'),
+                ]
+              : []),
             '\n=== TASK SCHEDULER & RUNNING PROCESSES ===',
             taskRes.markdown,
           );
@@ -1101,7 +1152,7 @@ export class GeminiLiveService {
             kind: 'markdown',
             id: `doctor-or-${Date.now()}`,
             title: `Project Doctor: ${located.bestMatch.name}`,
-            subtitle: `${located.bestMatch.path} · ${searchRes.filesScanned} files · ${taskRes.tasks.length} tasks`,
+            subtitle: `${located.bestMatch.path} · ${searchRes.filesScanned} files · ${searchRes.backendFiles.length} backend · ${searchRes.workflowFiles.length} workflows · ${taskRes.tasks.length} tasks`,
             markdown: `${located.markdown}\n\n---\n\n${searchRes.markdown}\n\n---\n\n${taskRes.markdown}`,
             updatedAt: now,
           });
@@ -1122,7 +1173,7 @@ export class GeminiLiveService {
           });
         }
 
-        localDoctorContext = sections.join('\n').slice(0, 12_000);
+        localDoctorContext = sections.join('\n').slice(0, 20_000);
       } catch (err) {
         console.warn(
           '[OpenRouterFallback] Local Project Doctor pre-scan failed:',
@@ -1138,7 +1189,7 @@ export class GeminiLiveService {
       'Reply strictly in the exact language the user writes in (Arabic, English, or French).',
       'If the user writes in Arabic, reply strictly in clear, natural Arabic ONLY — NEVER output Persian/Farsi, Urdu, or stray French words (voilà, merci, très, problème, fichier, dossier, données, erreur, parfait, etc.).',
       localDoctorContext
-        ? 'Real local Project Doctor scan results from the user’s PC are provided below. Use them directly to answer clearly and accurately — NEVER say you do not have access to their system or files. Clearly distinguish .url web shortcuts from local code folders.'
+        ? 'Real local Project Doctor scan results from the user’s PC — including matching backend/ and .github/workflows/ file lists, auto-read code excerpts, data timestamps, and filtered Task Scheduler/process status — are provided below. Immediately diagnose the actual code/workflow files and concrete root causes instead of stopping at folder metadata. NEVER say you do not have access to their system or files. Clearly distinguish .url web shortcuts from local code folders.'
         : '',
       langLock.directive,
     ]
@@ -2515,6 +2566,8 @@ export class GeminiLiveService {
           projectPath: res.projectPath,
           query: res.query,
           filesScanned: res.filesScanned,
+          backendFiles: res.backendFiles.slice(0, 30),
+          workflowFiles: res.workflowFiles.slice(0, 20),
           hitCount: res.hits.length,
           hits: res.hits.slice(0, 20),
           dataTimestamps: res.dataTimestamps.slice(0, 15),
