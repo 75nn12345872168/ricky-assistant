@@ -85,7 +85,10 @@ export class MemoryStore {
 
   private async loadDatabase(): Promise<Database> {
     await mkdir(dirname(this.dbPath), { recursive: true });
-    const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+    const rawWasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+    const wasmPath = rawWasmPath.includes('app.asar') && !rawWasmPath.includes('app.asar.unpacked')
+      ? rawWasmPath.replace('app.asar', 'app.asar.unpacked')
+      : rawWasmPath;
     const SQL = await initSqlJs({
       locateFile: () => wasmPath,
     });

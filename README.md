@@ -1,13 +1,20 @@
-# Ricky — Global-First Autonomous Project OS
+# Ricky — The First Local-First Autonomous Project OS
+
+### *Proactive Startup Ops Pulse · Dual-Brain Shadow Auditor · Closed-Loop Self-Healing*
+
+[![Download Latest Release](https://img.shields.io/github/v/release/75nn12345872168/ricky-assistant?label=Download%20Latest%20Release&style=for-the-badge&color=2ea043&logo=github)](https://github.com/75nn12345872168/ricky-assistant/releases/latest)
+[![Windows Installer](https://img.shields.io/badge/Windows-.exe%20%7C%20Portable-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/75nn12345872168/ricky-assistant/releases/latest)
+[![macOS Installer](https://img.shields.io/badge/macOS-.dmg%20Universal-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/75nn12345872168/ricky-assistant/releases/latest)
+[![Linux Installer](https://img.shields.io/badge/Linux-.AppImage-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/75nn12345872168/ricky-assistant/releases/latest)
 
 [![CI](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/ci.yml)
+[![Release](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/release.yml/badge.svg)](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Electron](https://img.shields.io/badge/Electron-35-47848F?logo=electron&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)
-![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 
-**Ricky** is a lightweight, Jarvis-inspired desktop AI voice companion and **Autonomous Project OS** built with **Electron, React, Vite, and TypeScript**. Designed for low-latency full-duplex voice conversation (Google Gemini Multimodal Live API) paired with a clean 50/50 split workspace, Ricky doesn't just chat—it continuously audits your local projects, detects stale runtime data and failing scheduled jobs across Windows, Linux, and macOS, reviews code patches with an independent Shadow Auditor, applies edits with automatic backups, and self-heals via closed-loop verification and rollback.
+**Ricky** is **The First Local-First Autonomous Project OS — Proactive Startup Ops Pulse, Dual-Brain Shadow Auditor, and Closed-Loop Self-Healing** built with **Electron, React, Vite, and TypeScript**. Paired with low-latency full-duplex voice conversation (Google Gemini Multimodal Live API), automatic zero-key local Ollama detection, and a minimalist 50/50 split workspace, Ricky doesn't just chat—it continuously audits your local projects, detects stale runtime data and failing scheduled jobs across Windows, Linux, and macOS, reviews line-range code patches with an independent Shadow Auditor, applies edits with automatic backups, and self-heals via closed-loop verification and rollback.
 
 ---
 
@@ -120,8 +127,8 @@ Before displaying any `patch_project_file` diff for approval, Ricky sends the pr
 
 Every diff card in the Artifact Panel displays a **"Shadow Audited"** (or **"Shadow Audit: Warning"**) badge alongside the auditor engine name and findings.
 
-### 4. Closed-Loop Self-Healing with Auto-Rollback & Inline Tool Interception
-- **`patch_project_file`**: Supports `replace`, `append`, and `overwrite` modes, auto-heals truncated JSON emitted by text/offline models (OpenRouter & Ollama) via an Inline JSON Tool Interceptor, renders a Before/After diff card, backs up the original file to `.ricky_backups/`, and waits for explicit user confirmation.
+### 4. Closed-Loop Self-Healing with Line-Range Patching & Auto-Rollback
+- **`patch_project_file`**: Supports bulletproof 1-indexed **line-range patching** (`start_line` / `end_line`), indentation-tolerant text replacement, `append`, and `overwrite` modes. Auto-heals truncated JSON emitted by text/offline models (OpenRouter & Ollama) via an Inline JSON Tool Interceptor, renders a Before/After diff card, backs up the original file to `.ricky_backups/`, and waits for explicit user confirmation.
 - **`verify_project_run`**: Runs the project's entry, sync, or build script, re-audits runtime data timestamps to verify **`STALE → FRESH`** transitions, and **automatically rolls back from `.ricky_backups/`** if execution exits non-zero.
 
 ### 5. 3-Tier Safety Guardrails
@@ -142,16 +149,23 @@ All shell, file-write, and scheduled-task operations pass through `electron/guar
   - **Screen Vision & Desktop Control** (`take_screenshot`, `open_app` with Desktop wildcard `shell.openPath()`, `run_powershell`, Unicode-safe `type_text`).
   - **Multi-Key 60s Rotation**: Automatic HTTP 429 cooldown rotation across `GEMINI_API_KEY` + `GEMINI_BACKUP_KEYS` with OpenRouter and local Ollama fallbacks.
 
-### 7. Zero-Config Onboarding
-No manual `.env` editing required—click **Settings** in the top-left HUD (or use the automatic first-run setup modal) to enter your free **Google AI Studio** key, optional **OpenRouter** key, or local **Ollama** URL (`http://localhost:11434`) with live model probing and instant hot-reload.
+### 7. Zero-Friction Local First Run & Zero-Config Onboarding
+- **Instant Local Ollama Detection**: On launch, Ricky automatically probes `http://127.0.0.1:11434/api/tags`. If Ollama is running and no cloud key is configured, Ricky seamlessly activates the best installed local model for instant zero-key value.
+- **One-Click Settings**: Click **Settings** in the top-left HUD at any time to add a free **Google AI Studio** key (for full-duplex Live Voice), optional **OpenRouter** key, or custom **Ollama** URL with live model probing and instant hot-reload—no manual `.env` editing required.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+### Option A: One-Click Installers (Recommended)
+Download the latest prebuilt installer for your OS from [**GitHub Releases**](https://github.com/75nn12345872168/ricky-assistant/releases/latest):
+- **Windows**: `Ricky Setup *.exe` (NSIS installer) or `Ricky *.exe` (Portable)
+- **macOS**: `Ricky-*.dmg` (Apple Silicon & Intel)
+- **Linux**: `Ricky-*.AppImage`
+
+### Option B: Run from Source
 - **Node.js 20+** (Windows 11, Linux, or macOS)
-- A free **Google AI Studio API Key** ([get one here](https://aistudio.google.com/apikey)) — or a local **Ollama** instance (`http://localhost:11434`)
+- Local **Ollama** (`http://127.0.0.1:11434`) — **OR** a free **Google AI Studio API Key** ([get one here](https://aistudio.google.com/apikey))
 
 ### Install & Run
 

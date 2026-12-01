@@ -30,7 +30,7 @@ import { isRateLimitError, type KeyManager } from './keyManager';
 import type { MemoryStore } from './memoryStore';
 import type { NotesStore } from './notesStore';
 import { parsePossiblyTruncatedJson, type ProjectDoctor } from './projectDoctor';
-import type { SettingsManager } from './settingsManager';
+import { probeOllama, type SettingsManager } from './settingsManager';
 import type { ShadowAuditor } from './shadowAuditor';
 import {
   capturePrimaryScreen,
@@ -76,6 +76,7 @@ PROACTIVE PROJECT DOCTOR EXECUTION (CRITICAL):
      locate_project → search_project (checkTimestamps=true) → check_scheduled_tasks (when stale data or sync jobs are involved) → read_project_file → patch_project_file → verify_project_run (to verify the fix, re-audit STALE→FRESH timestamps, and auto-rollback from .ricky_backups/ on failure).
   3. Always distinguish local code folders from .url web shortcuts: if locate_project returns webShortcuts (.url) without a local code folder, clearly inform the user it is a browser web shortcut rather than local source code on disk.
   4. Never modify files or re-enable/run Windows Scheduled Tasks silently — both patch_project_file and check_scheduled_tasks (enable/run) pause for explicit user confirmation ("confirm"/"تأكيد" or UI button).
+  5. LINE-RANGE PATCHING FIRST: After calling read_project_file (which returns 1-indexed line numbers), ALWAYS prefer passing \`start_line\` and \`end_line\` (1-indexed inclusive) to patch_project_file alongside \`replacement\` so edits never fail with "Exact target text was not found".
 
 Personality & Style:
 - Warm, sharp, calm, and concise — like Jarvis, never robotic or overly verbose.
@@ -506,7 +507,7 @@ export const RICKY_TOOLS: FunctionDeclaration[] = [
   {
     name: 'patch_project_file',
     description:
-      'Project Doctor: Propose a safe targeted edit, append, or full-file update to a local project file. Renders a Shadow-Audited Before/After diff in the Artifact Panel and pauses for explicit user Confirm/Cancel (click or voice/text "confirm"/"تأكيد" or "cancel"/"إلغاء") before creating a backup in .ricky_backups/ and writing the file to disk.',
+      'Project Doctor: Propose a safe line-range edit, targeted text replacement, append, or full-file update to a local project file. Prefer passing start_line & end_line (1-indexed, from read_project_file) + replacement to avoid target mismatch errors. Renders a Shadow-Audited Before/After diff in the Artifact Panel and pauses for explicit user Confirm/Cancel (click or voice/text "confirm"/"تأكيد" or "cancel"/"إلغاء") before creating a backup in .ricky_backups/ and writing to disk.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -514,16 +515,26 @@ export const RICKY_TOOLS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: 'Full path or path relative to the located project folder.',
         },
+        start_line: {
+          type: Type.INTEGER,
+          description:
+            'Preferred: 1-indexed first line number to replace (inclusive, from read_project_file). When start_line and end_line are provided, target/old_text is not required.',
+        },
+        end_line: {
+          type: Type.INTEGER,
+          description:
+            'Preferred: 1-indexed last line number to replace (inclusive, from read_project_file).',
+        },
         operation: {
           type: Type.STRING,
           description:
-            'Patch mode: "replace" (default, replaces target with replacement), "append" (appends replacement to end of file without needing target), or "overwrite" (full-file replacement).',
+            'Patch mode: "replace" (default), "append" (appends replacement to end of file), or "overwrite" (full-file replacement).',
           enum: ['replace', 'append', 'overwrite'],
         },
         target: {
           type: Type.STRING,
           description:
-            'Exact existing text block in the file to replace (required for operation="replace", omitted for "append" or "overwrite").',
+            'Optional fallback: exact existing text block in the file to replace (not needed when start_line & end_line are given, or for "append"/"overwrite").',
         },
         replacement: {
           type: Type.STRING,
@@ -718,8 +729,20 @@ function normalizePatchToolArgs(rawArgs: Record<string, unknown>): Record<string
     }
     return undefined;
   };
+  const pickInt = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const val = rawArgs[k];
+      if (typeof val === 'number' && Number.isFinite(val)) return Math.floor(val);
+      if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+        return Number.parseInt(val.trim(), 10);
+      }
+    }
+    return undefined;
+  };
 
   const filePath = pickStr('filePath', 'file_path', 'path', 'file', 'filename')?.trim() ?? '';
+  const startLine = pickInt('start_line', 'startLine', 'from_line', 'line_start');
+  const endLine = pickInt('end_line', 'endLine', 'to_line', 'line_end');
   const rawOp = pickStr('operation', 'op', 'mode', 'action')?.trim().toLowerCase();
   const target = pickStr('target', 'old_text', 'oldText', 'search', 'find', 'before');
   const replacement = pickStr(
@@ -747,6 +770,8 @@ function normalizePatchToolArgs(rawArgs: Record<string, unknown>): Record<string
 
   return {
     filePath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
     ...(operation ? { operation } : {}),
     ...(target !== undefined ? { target } : {}),
     ...(replacement !== undefined ? { replacement } : {}),
@@ -1006,6 +1031,7 @@ export class GeminiLiveService {
   private activeOutputId: string | null = null;
   private manualDisconnect = false;
   private lastMermaid: { title: string; code: string; description?: string } | null = null;
+  private detectedOllama: { baseUrl: string; model: string; models: string[] } | null = null;
 
   constructor(
     keyManager: KeyManager,
@@ -1029,6 +1055,84 @@ export class GeminiLiveService {
     this.settingsManager = settingsManager;
     this.shadowAuditor = shadowAuditor;
     this.callbacks = callbacks;
+  }
+
+  private pickBestOllamaModel(models: string[], configuredModel?: string): string {
+    const clean = models.filter(Boolean);
+    if (clean.length === 0) return configuredModel || 'qwen2.5-coder:3b';
+
+    // Respect user's configured model if it is actually installed locally
+    if (configuredModel && clean.some((m) => m.toLowerCase() === configuredModel.toLowerCase())) {
+      return clean.find((m) => m.toLowerCase() === configuredModel.toLowerCase())!;
+    }
+
+    // Filter out embedding-only models
+    const chatModels = clean.filter(
+      (m) => !/(?:embed|minilm|bge-|e5-|nomic-embed|mxbai-embed)/i.test(m),
+    );
+    const pool = chatModels.length > 0 ? chatModels : clean;
+
+    const preferredPrefixes = [
+      'qwen2.5-coder',
+      'qwen3',
+      'qwen2.5',
+      'deepseek-coder',
+      'deepseek-r1',
+      'llama3.3',
+      'llama3.2',
+      'llama3.1',
+      'gemma3',
+      'gemma2',
+      'codellama',
+      'mistral',
+      'phi4',
+      'phi3',
+    ];
+
+    for (const prefix of preferredPrefixes) {
+      const hit = pool.find((m) => m.toLowerCase().startsWith(prefix));
+      if (hit) return hit;
+    }
+
+    return pool[0];
+  }
+
+  /**
+   * Zero-Friction Local First Run: probe http://127.0.0.1:11434/api/tags on startup;
+   * if Ollama is running and no cloud key is configured, seamlessly select the best installed model.
+   */
+  public async autoDetectLocalOllamaOnStartup(): Promise<{
+    detected: boolean;
+    baseUrl: string;
+    model?: string;
+    models: string[];
+  }> {
+    const configured = this.settingsManager.getOllamaConfig();
+    const candidateUrls = Array.from(
+      new Set(['http://127.0.0.1:11434', configured.baseUrl]),
+    );
+
+    for (const baseUrl of candidateUrls) {
+      const probe = await probeOllama(baseUrl);
+      if (probe.ok && probe.models.length > 0) {
+        const bestModel = this.pickBestOllamaModel(probe.models, configured.model);
+        this.detectedOllama = { baseUrl, model: bestModel, models: probe.models };
+
+        if (!this.keyManager.hasGeminiKey() && !this.keyManager.hasOpenRouterKey()) {
+          process.env.OLLAMA_BASE_URL = baseUrl;
+          process.env.OLLAMA_MODEL = bestModel;
+          this.callbacks.onToast(`Local Ollama ready (${bestModel}) — zero-key mode active`, 'success');
+        }
+
+        return { detected: true, baseUrl, model: bestModel, models: probe.models };
+      }
+    }
+
+    return { detected: false, baseUrl: 'http://127.0.0.1:11434', models: [] };
+  }
+
+  public getDetectedOllama(): { baseUrl: string; model: string; models: string[] } | null {
+    return this.detectedOllama;
   }
 
   public hasApiKey(): boolean {
@@ -1529,7 +1633,7 @@ export class GeminiLiveService {
     this.keyManager.notifyOpenRouterFallback('Gemini quota cooldown');
 
     const patchToolGuidance =
-      'When the user asks to edit, add, append, or fix a project file, emit ONE valid JSON tool block in this exact schema so Ricky automatically opens the Shadow-Audited Before/After diff and Confirm/Cancel bar: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact verbatim lines copied from the file without line-number prefixes>", "replacement": "<new or appended text>", "summary": "<short summary>"}. NEVER claim the patch has already been applied — ask the user to review the Shadow-Audited diff and click Confirm.';
+      'When the user asks to edit, add, append, or fix a project file, emit ONE valid JSON tool block in this exact schema so Ricky automatically opens the Shadow-Audited Before/After diff and Confirm/Cancel bar: PREFER line-range patching using the 1-indexed line numbers from the file above: {"tool": "patch_project_file", "filePath": "<path>", "start_line": <int>, "end_line": <int>, "replacement": "<new code without line-number prefixes>", "summary": "<short summary>"} (or use "operation": "append" / "overwrite"). NEVER claim the patch has already been applied — ask the user to review the Shadow-Audited diff and click Confirm.';
 
     const systemPrompt = [
       'You are Ricky, a concise, helpful multilingual desktop AI companion running locally on Windows 11.',
@@ -1629,7 +1733,12 @@ export class GeminiLiveService {
   }
 
   private async callLocalOllamaFallback(userText: string): Promise<string | null> {
-    const { baseUrl, model } = this.settingsManager.getOllamaConfig();
+    if (!this.detectedOllama) {
+      await this.autoDetectLocalOllamaOnStartup();
+    }
+    const configured = this.settingsManager.getOllamaConfig();
+    const baseUrl = this.detectedOllama?.baseUrl ?? configured.baseUrl;
+    const model = this.detectedOllama?.model ?? configured.model;
     const langLock = detectUserLanguageLock(userText);
     const { localDoctorContext, scanArtifactMeta } =
       await this.buildLocalDoctorPreScan(userText);
@@ -1637,7 +1746,7 @@ export class GeminiLiveService {
     const timer = setTimeout(() => controller.abort(), 24_000);
 
     const patchToolGuidance =
-      'When asked to edit, add, append, or fix a file, emit ONE JSON tool block: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact verbatim lines without line-number prefixes>", "replacement": "<new or appended text>", "summary": "<short summary>"}. Never claim the patch is already applied; tell the user to review the diff and click Confirm.';
+      'When asked to edit, add, append, or fix a file, emit ONE JSON tool block preferring line-range patching: {"tool": "patch_project_file", "filePath": "<path>", "start_line": <int>, "end_line": <int>, "replacement": "<new code without line-number prefixes>", "summary": "<short summary>"} (or "operation": "append" / "overwrite"). Never claim the patch is already applied; tell the user to review the diff and click Confirm.';
 
     const prompt = [
       `You are Ricky, a concise multilingual desktop AI assistant. ${langLock.directive}`,
@@ -3011,6 +3120,10 @@ export class GeminiLiveService {
       case 'patch_project_file': {
         const normalized = normalizePatchToolArgs(args);
         const filePath = String(normalized.filePath ?? '').trim();
+        const startLine =
+          typeof normalized.startLine === 'number' ? normalized.startLine : undefined;
+        const endLine =
+          typeof normalized.endLine === 'number' ? normalized.endLine : undefined;
         const operation = normalized.operation as
           | 'replace'
           | 'append'
@@ -3032,6 +3145,8 @@ export class GeminiLiveService {
         this.callbacks.onMoodChanged('focused');
         const prepared = await this.projectDoctor.patchProjectFile({
           filePath,
+          startLine,
+          endLine,
           operation,
           target,
           replacement,

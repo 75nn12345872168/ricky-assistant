@@ -42,9 +42,10 @@ import { capturePrimaryScreen } from './windowsControl';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = resolve(__dirname, '..');
+const dataRoot = app.isPackaged ? app.getPath('userData') : projectRoot;
 
-// Load GEMINI_API_KEY from project root .env
-dotenv.config({ path: join(projectRoot, '.env') });
+// Load API keys & preferences from writable dataRoot .env (userData when packaged, projectRoot in dev)
+dotenv.config({ path: join(dataRoot, '.env') });
 
 const FULL_MIN_WIDTH = 920;
 const FULL_MIN_HEIGHT = 580;
@@ -56,11 +57,11 @@ let mainWindow: BrowserWindow | null = null;
 let savedNormalBounds: Rectangle | null = null;
 let savedWasMaximized = false;
 
-const notesStore = new NotesStore(projectRoot);
-const imageStore = new ImageStore(projectRoot);
-const memoryStore = new MemoryStore(projectRoot);
-const settingsManager = new SettingsManager(projectRoot);
-const projectDoctor = new ProjectDoctor(projectRoot);
+const notesStore = new NotesStore(dataRoot);
+const imageStore = new ImageStore(dataRoot);
+const memoryStore = new MemoryStore(dataRoot);
+const settingsManager = new SettingsManager(dataRoot);
+const projectDoctor = new ProjectDoctor(app.isPackaged ? app.getPath('home') : projectRoot);
 const guardrailManager = new GuardrailManager((pending) => {
   sendToRenderer(IPC_CHANNELS.EVT_GUARDRAIL_PENDING, pending);
 });
@@ -880,6 +881,21 @@ app.whenReady().then(async () => {
 
   registerIpcHandlers();
   createMainWindow();
+
+  // Zero-Friction Local First Run: auto-probe local Ollama on startup
+  void liveService.autoDetectLocalOllamaOnStartup().then((ollama) => {
+    if (
+      ollama.detected &&
+      ollama.model &&
+      !keyManager.hasGeminiKey() &&
+      !keyManager.hasOpenRouterKey()
+    ) {
+      broadcastState({
+        statusMessage: `Local Ollama (${ollama.model})`,
+        model: ollama.model,
+      });
+    }
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

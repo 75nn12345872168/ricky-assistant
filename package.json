@@ -1,7 +1,10 @@
 {
   "name": "ricky-assistant",
   "version": "1.0.0",
-  "description": "Ricky - Jarvis-like desktop AI voice companion for Windows 11",
+  "description": "Ricky — The First Local-First Autonomous Project OS (Proactive Startup Ops Pulse, Dual-Brain Shadow Auditor, Closed-Loop Self-Healing)",
+  "author": "Gibrel",
+  "license": "MIT",
+  "homepage": "https://github.com/75nn12345872168/ricky-assistant",
   "type": "module",
   "main": "dist-electron/main.mjs",
   "scripts": {
@@ -10,7 +13,72 @@
     "build:renderer": "vite build",
     "build": "npm run typecheck && npm run build:electron && npm run build:renderer",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "start": "npm run build:electron && electron ."
+    "start": "npm run build:electron && electron .",
+    "dist": "npm run build && electron-builder",
+    "dist:win": "npm run build && electron-builder --win",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:linux": "npm run build && electron-builder --linux"
+  },
+  "build": {
+    "appId": "com.gibrel.ricky",
+    "productName": "Ricky",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "**/node_modules/sql.js/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
+    },
+    "linux": {
+      "category": "Development",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
   },
   "dependencies": {
     "@google/genai": "latest",
@@ -29,6 +97,7 @@
     "@types/sql.js": "^1.16.1",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
   }

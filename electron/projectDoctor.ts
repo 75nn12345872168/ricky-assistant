@@ -1769,6 +1769,8 @@ export class ProjectDoctor {
     replacement?: string;
     content?: string;
     operation?: 'replace' | 'append' | 'overwrite' | 'full_file';
+    startLine?: number;
+    endLine?: number;
     replaceAll?: boolean;
     summary?: string;
   }): Promise<PreparedFilePatch> {
@@ -1781,6 +1783,8 @@ export class ProjectDoctor {
     replacement?: string;
     content?: string;
     operation?: 'replace' | 'append' | 'overwrite' | 'full_file';
+    startLine?: number;
+    endLine?: number;
     replaceAll?: boolean;
     summary?: string;
   }): Promise<PreparedFilePatch> {
@@ -1809,7 +1813,19 @@ export class ProjectDoctor {
 
     if (!cleaned) return fail('filePath is required.');
 
-    // Determine effective operation mode: 'append', 'overwrite'/'full_file', or 'replace'
+    // Parse optional 1-indexed line-range boundaries (startLine / endLine)
+    const parsedStart =
+      typeof params.startLine === 'number' && Number.isFinite(params.startLine)
+        ? Math.floor(params.startLine)
+        : undefined;
+    const parsedEnd =
+      typeof params.endLine === 'number' && Number.isFinite(params.endLine)
+        ? Math.floor(params.endLine)
+        : parsedStart;
+    const hasLineRange =
+      parsedStart !== undefined && parsedEnd !== undefined && parsedStart >= 1 && parsedEnd >= parsedStart;
+
+    // Determine effective operation mode: 'line_range', 'append', 'overwrite'/'full_file', or 'replace'
     const rawOp = (params.operation ?? '').toLowerCase().trim();
     const targetText = typeof params.target === 'string' ? params.target : '';
     const replacementText =
@@ -1818,20 +1834,22 @@ export class ProjectDoctor {
         : typeof params.content === 'string'
           ? params.content
           : '';
-    const effectiveOp: 'replace' | 'append' | 'overwrite' =
-      rawOp === 'append'
-        ? 'append'
-        : rawOp === 'overwrite' || rawOp === 'full_file' || rawOp === 'full' || rawOp === 'write'
-          ? 'overwrite'
-          : !targetText && typeof params.content === 'string' && params.content.length > 0
+    const effectiveOp: 'line_range' | 'replace' | 'append' | 'overwrite' =
+      hasLineRange && rawOp !== 'append' && rawOp !== 'overwrite' && rawOp !== 'full_file'
+        ? 'line_range'
+        : rawOp === 'append'
+          ? 'append'
+          : rawOp === 'overwrite' || rawOp === 'full_file' || rawOp === 'full' || rawOp === 'write'
             ? 'overwrite'
-            : !targetText && replacementText.length > 0
-              ? 'append'
-              : 'replace';
+            : !targetText && typeof params.content === 'string' && params.content.length > 0
+              ? 'overwrite'
+              : !targetText && replacementText.length > 0
+                ? 'append'
+                : 'replace';
 
     if (effectiveOp === 'replace' && !targetText) {
       return fail(
-        'target text to replace cannot be empty (or pass operation: "append" / "overwrite").',
+        'target text to replace cannot be empty (or pass start_line & end_line, or operation: "append" / "overwrite").',
       );
     }
     if ((effectiveOp === 'append' || effectiveOp === 'overwrite') && !replacementText) {
@@ -1885,7 +1903,38 @@ export class ProjectDoctor {
 
     const origLines = normOriginal.split('\n');
 
-    if (effectiveOp === 'append') {
+    const stripLineNumberPrefixes = (block: string): string => {
+      const lines = block.split('\n');
+      const nonEmpty = lines.filter((l) => l.trim().length > 0);
+      if (nonEmpty.length > 0 && nonEmpty.every((l) => /^\s*\d+\s*\|\s?/.test(l))) {
+        return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, '')).join('\n');
+      }
+      return block;
+    };
+
+    if (effectiveOp === 'line_range' && parsedStart !== undefined && parsedEnd !== undefined) {
+      if (parsedStart > origLines.length) {
+        return fail(
+          `start_line (${parsedStart}) exceeds file length (${origLines.length} lines).`,
+        );
+      }
+      const safeEnd = Math.min(parsedEnd, origLines.length);
+      const cleanReplacement = stripLineNumberPrefixes(normReplacement);
+      const replLines = cleanReplacement === '' ? [] : cleanReplacement.split('\n');
+
+      const rebuilt = [
+        ...origLines.slice(0, parsedStart - 1),
+        ...replLines,
+        ...origLines.slice(safeEnd),
+      ];
+
+      matchCount = 1;
+      normUpdated = rebuilt.join('\n');
+      startLine = parsedStart;
+      ctxBeforeStart = Math.max(0, parsedStart - 1 - 2);
+      ctxBeforeEnd = Math.min(origLines.length, safeEnd + 2);
+      ctxAfterEnd = Math.min(rebuilt.length, parsedStart - 1 + replLines.length + 2);
+    } else if (effectiveOp === 'append') {
       const trimmedAddition = normReplacement.replace(/^\n+/, '');
       const sep =
         normOriginal.length === 0 ? '' : normOriginal.endsWith('\n') ? '' : '\n';
@@ -1915,18 +1964,6 @@ export class ProjectDoctor {
       ctxBeforeEnd = Math.min(origLines.length, ctxBeforeStart + 25);
       ctxAfterEnd = Math.min(newLines.length, ctxBeforeStart + 25);
     } else {
-      const stripLineNumberPrefixes = (block: string): string => {
-        const lines = block.split('\n');
-        const nonEmpty = lines.filter((l) => l.trim().length > 0);
-        if (
-          nonEmpty.length > 0 &&
-          nonEmpty.every((l) => /^\s*\d+\s*\|\s?/.test(l))
-        ) {
-          return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, '')).join('\n');
-        }
-        return block;
-      };
-
       const cleanTarget = stripLineNumberPrefixes(normTarget);
       const cleanReplacement = stripLineNumberPrefixes(normReplacement);
 
@@ -2067,11 +2104,13 @@ export class ProjectDoctor {
     const updatedContent = usesCrlf ? normUpdated.replace(/\n/g, '\r\n') : normUpdated;
 
     const defaultSummary =
-      effectiveOp === 'append'
-        ? `Append to ${basename(resolvedPath)}`
-        : effectiveOp === 'overwrite'
-          ? `Update full file ${basename(resolvedPath)}`
-          : `Replace ${matchCount} occurrence${matchCount === 1 ? '' : 's'} in ${basename(resolvedPath)}`;
+      effectiveOp === 'line_range' && parsedStart !== undefined && parsedEnd !== undefined
+        ? `Replace lines ${parsedStart}–${Math.min(parsedEnd, origLines.length)} in ${basename(resolvedPath)}`
+        : effectiveOp === 'append'
+          ? `Append to ${basename(resolvedPath)}`
+          : effectiveOp === 'overwrite'
+            ? `Update full file ${basename(resolvedPath)}`
+            : `Replace ${matchCount} occurrence${matchCount === 1 ? '' : 's'} in ${basename(resolvedPath)}`;
 
     return {
       ok: true,
