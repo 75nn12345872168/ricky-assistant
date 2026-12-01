@@ -1915,32 +1915,132 @@ export class ProjectDoctor {
       ctxBeforeEnd = Math.min(origLines.length, ctxBeforeStart + 25);
       ctxAfterEnd = Math.min(newLines.length, ctxBeforeStart + 25);
     } else {
-      const firstIdx = normOriginal.indexOf(normTarget);
-      if (firstIdx === -1) {
-        return fail(
-          'Exact target text was not found in the file. Read the file first with read_project_file to verify exact lines, or use operation: "append" / "overwrite".',
-        );
-      }
+      const stripLineNumberPrefixes = (block: string): string => {
+        const lines = block.split('\n');
+        const nonEmpty = lines.filter((l) => l.trim().length > 0);
+        if (
+          nonEmpty.length > 0 &&
+          nonEmpty.every((l) => /^\s*\d+\s*\|\s?/.test(l))
+        ) {
+          return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, '')).join('\n');
+        }
+        return block;
+      };
 
-      if (params.replaceAll) {
-        const parts = normOriginal.split(normTarget);
-        matchCount = parts.length - 1;
-        normUpdated = parts.join(normReplacement);
+      const cleanTarget = stripLineNumberPrefixes(normTarget);
+      const cleanReplacement = stripLineNumberPrefixes(normReplacement);
+
+      const firstIdx = normOriginal.indexOf(cleanTarget);
+      if (firstIdx !== -1) {
+        if (params.replaceAll) {
+          const parts = normOriginal.split(cleanTarget);
+          matchCount = parts.length - 1;
+          normUpdated = parts.join(cleanReplacement);
+        } else {
+          matchCount = 1;
+          normUpdated =
+            normOriginal.slice(0, firstIdx) +
+            cleanReplacement +
+            normOriginal.slice(firstIdx + cleanTarget.length);
+        }
+
+        const newLines = normUpdated.split('\n');
+        startLine = normOriginal.slice(0, firstIdx).split('\n').length;
+        const targetLineSpan = cleanTarget.split('\n').length;
+        const replLineSpan = cleanReplacement.split('\n').length;
+        ctxBeforeStart = Math.max(0, startLine - 1 - 2);
+        ctxBeforeEnd = Math.min(origLines.length, startLine - 1 + targetLineSpan + 2);
+        ctxAfterEnd = Math.min(newLines.length, startLine - 1 + replLineSpan + 2);
       } else {
-        matchCount = 1;
-        normUpdated =
-          normOriginal.slice(0, firstIdx) +
-          normReplacement +
-          normOriginal.slice(firstIdx + normTarget.length);
-      }
+        // Indentation-tolerant, line-trimmed whitespace-normalized fallback match
+        const normWs = (line: string): string => line.trim().replace(/\s+/g, ' ');
+        const rawTargetLines = cleanTarget.split('\n');
+        // Trim accidental leading/trailing blank lines on target if needed
+        let targetLines = rawTargetLines;
+        while (targetLines.length > 1 && targetLines[0].trim() === '') {
+          targetLines = targetLines.slice(1);
+        }
+        while (targetLines.length > 1 && targetLines[targetLines.length - 1].trim() === '') {
+          targetLines = targetLines.slice(0, -1);
+        }
 
-      const newLines = normUpdated.split('\n');
-      startLine = normOriginal.slice(0, firstIdx).split('\n').length;
-      const targetLineSpan = normTarget.split('\n').length;
-      const replLineSpan = normReplacement.split('\n').length;
-      ctxBeforeStart = Math.max(0, startLine - 1 - 2);
-      ctxBeforeEnd = Math.min(origLines.length, startLine - 1 + targetLineSpan + 2);
-      ctxAfterEnd = Math.min(newLines.length, startLine - 1 + replLineSpan + 2);
+        const normTargetLines = targetLines.map(normWs);
+        const normOrigLines = origLines.map(normWs);
+        const span = normTargetLines.length;
+
+        const matchStarts: number[] = [];
+        if (span > 0 && normTargetLines.some((l) => l.length > 0)) {
+          for (let i = 0; i <= normOrigLines.length - span; i++) {
+            let allMatch = true;
+            for (let k = 0; k < span; k++) {
+              if (normOrigLines[i + k] !== normTargetLines[k]) {
+                allMatch = false;
+                break;
+              }
+            }
+            if (allMatch) {
+              matchStarts.push(i);
+              if (!params.replaceAll) break;
+              i += span - 1;
+            }
+          }
+        }
+
+        if (matchStarts.length === 0) {
+          return fail(
+            'Exact target text was not found in the file (even after whitespace/indentation normalization). Read the file first with read_project_file to verify exact lines, or use operation: "append" / "overwrite".',
+          );
+        }
+
+        const getIndent = (line: string): string => {
+          const m = line.match(/^([ \t]*)/);
+          return m ? m[1] : '';
+        };
+
+        const reindentReplacement = (matchStartIdx: number): string[] => {
+          const replLines = cleanReplacement.split('\n');
+          const firstOrigNonEmpty =
+            origLines.slice(matchStartIdx, matchStartIdx + span).find((l) => l.trim().length > 0) ??
+            '';
+          const firstTargetNonEmpty = targetLines.find((l) => l.trim().length > 0) ?? '';
+          const origIndent = getIndent(firstOrigNonEmpty);
+          const targetIndent = getIndent(firstTargetNonEmpty);
+
+          if (origIndent === targetIndent) {
+            return replLines;
+          }
+
+          return replLines.map((line) => {
+            if (!line.trim()) return '';
+            if (targetIndent && line.startsWith(targetIndent)) {
+              return origIndent + line.slice(targetIndent.length);
+            }
+            if (!targetIndent && origIndent && !line.startsWith(origIndent)) {
+              return origIndent + line;
+            }
+            return line;
+          });
+        };
+
+        const rebuilt: string[] = [];
+        let cursor = 0;
+        let firstReplLen = 0;
+        for (const matchIdx of matchStarts) {
+          rebuilt.push(...origLines.slice(cursor, matchIdx));
+          const adjustedRepl = reindentReplacement(matchIdx);
+          if (firstReplLen === 0) firstReplLen = adjustedRepl.length;
+          rebuilt.push(...adjustedRepl);
+          cursor = matchIdx + span;
+        }
+        rebuilt.push(...origLines.slice(cursor));
+
+        matchCount = matchStarts.length;
+        normUpdated = rebuilt.join('\n');
+        startLine = matchStarts[0] + 1;
+        ctxBeforeStart = Math.max(0, startLine - 1 - 2);
+        ctxBeforeEnd = Math.min(origLines.length, startLine - 1 + span + 2);
+        ctxAfterEnd = Math.min(rebuilt.length, startLine - 1 + firstReplLen + 2);
+      }
     }
 
     const newLines = normUpdated.split('\n');

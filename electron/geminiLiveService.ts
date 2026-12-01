@@ -1284,15 +1284,15 @@ export class GeminiLiveService {
 
           if (lang === 'arabic') {
             statusNotes.push(
-              `تم تجهيز التعديل المقترح لملف \`${shortName}\` وعرض مقارنة قبل/بعد${auditBadge} في اللوحة الجانبية. اضغط «تأكيد» أو اكتب/قل «تأكيد» لتطبيق التعديل (مع حفظ نسخة احتياطية في \`.ricky_backups/\`) أو «إلغاء».`,
+              `تم تجهيز التعديل المقترح لملف \`${shortName}\` وفحصه عبر المدقق المزدوج${auditBadge} — لم يُكتب على القرص بعد. راجع مقارنة قبل/بعد في اللوحة الجانبية ثم اضغط «تأكيد» (أو اكتب/قل «تأكيد») لتطبيق التعديل وحفظ نسخة احتياطية في \`.ricky_backups/\`، أو «إلغاء».`,
             );
           } else if (lang === 'french') {
             statusNotes.push(
-              `Le diff Avant/Après pour \`${shortName}\`${auditBadge} est prêt dans le panneau latéral. Cliquez sur Confirmer ou dites « confirm » / « cancel ».`,
+              `Le correctif proposé pour \`${shortName}\` est prêt et vérifié${auditBadge} — il n'est pas encore appliqué. Vérifiez le diff Avant/Après dans le panneau latéral puis cliquez sur Confirmer (ou dites « confirm ») ou Annuler.`,
             );
           } else {
             statusNotes.push(
-              `Prepared the Before/After diff for \`${shortName}\`${auditBadge} in the Artifact Panel. Click Confirm or say/type "confirm" (backup saved to \`.ricky_backups/\`) or "cancel".`,
+              `Proposed patch for \`${shortName}\` is ready and Shadow-Audited${auditBadge} — not yet written to disk. Review the Before/After diff in the Artifact Panel and click Confirm (or say/type "confirm") to apply it with a backup in \`.ricky_backups/\`, or click Cancel.`,
             );
           }
         } else if (!result.ok && result.error) {
@@ -1307,7 +1307,22 @@ export class GeminiLiveService {
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
-    if (statusNotes.length > 0) {
+    if (renderedDiff && statusNotes.length > 0) {
+      // Guard against premature "already patched / تم تطبيق التصحيح" prose emitted by fallback models
+      // before the user has actually clicked Confirm in the Guardrails banner.
+      const hasPrematureAppliedClaim =
+        /(?:تم\s*(?:تطبيق|تعديل|تحديث|إضافة|اضافة|إصلاح|اصلاح|تصحيح|حفظ|تنفيذ)|لقد\s*(?:قمت\s*بـ?تعديل|عدلت|حدثت|أضفت|صلحت|طبقت))/.test(
+          cleanedReply,
+        ) ||
+        /\b(?:i(?:'ve| have)\s+(?:applied|patched|updated|modified|edited|fixed|added)|has been (?:applied|patched|updated|modified|fixed)|successfully\s+(?:applied|patched|updated|modified)|patched\s+successfully|patch\s+applied)\b/i.test(
+          cleanedReply,
+        ) ||
+        /(?:a été appliqué|j'ai modifié|j'ai corrigé|appliqué avec succès)/i.test(cleanedReply);
+
+      cleanedReply = hasPrematureAppliedClaim || !cleanedReply
+        ? statusNotes.join('\n')
+        : `${cleanedReply}\n\n${statusNotes.join('\n')}`;
+    } else if (statusNotes.length > 0) {
       cleanedReply = cleanedReply
         ? `${cleanedReply}\n\n${statusNotes.join('\n')}`
         : statusNotes.join('\n');
@@ -1373,12 +1388,25 @@ export class GeminiLiveService {
           );
         }
 
-        // Prioritize any filename explicitly mentioned by the user + .github/workflows/ + backend/ code files
+        // Prioritize any filename explicitly mentioned by the user (read FULL up to 250 lines)
+        // + .github/workflows/ + backend/ code files
         const lowerUser = userText.toLowerCase();
+        const mentionedTokens = new Set<string>(
+          (userText.match(/[a-zA-Z0-9_.-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|ya?ml|txt|sql|sh|ps1|md)\b/gi) ?? [])
+            .map((t) => t.toLowerCase()),
+        );
+
         const explicitlyMentioned = searchRes.discoveredFiles.filter((rel) => {
-          const base = rel.split('/').pop()?.toLowerCase() ?? '';
-          return (base.length >= 4 && lowerUser.includes(base)) || lowerUser.includes(rel.toLowerCase());
+          const relLower = rel.toLowerCase();
+          const base = relLower.split('/').pop() ?? '';
+          return (
+            (base.length >= 4 && lowerUser.includes(base)) ||
+            lowerUser.includes(relLower) ||
+            mentionedTokens.has(base) ||
+            mentionedTokens.has(relLower)
+          );
         });
+        const explicitlyMentionedSet = new Set(explicitlyMentioned.map((f) => f.toLowerCase()));
 
         const prioritizedCodeFiles = Array.from(
           new Set([
@@ -1392,17 +1420,33 @@ export class GeminiLiveService {
           ]),
         ).slice(0, 7);
 
+        const targetFileContents: string[] = [];
         const codeExcerpts: string[] = [];
         for (const relFile of prioritizedCodeFiles) {
-          const readRes = await this.projectDoctor.readProjectFile(relFile, 1, 100);
+          const isExplicitTarget = explicitlyMentionedSet.has(relFile.toLowerCase());
+          const maxLine = isExplicitTarget ? 250 : 100;
+          const charCap = isExplicitTarget ? 12_000 : 2_200;
+          const readRes = await this.projectDoctor.readProjectFile(relFile, 1, maxLine);
           if (readRes.ok && readRes.numberedContent.trim()) {
-            codeExcerpts.push(
-              `--- FILE: ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, 2200)}`,
-            );
+            if (isExplicitTarget) {
+              targetFileContents.push(
+                `--- FULL TARGET FILE (copy exact verbatim lines for target/old_text): ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, charCap)}`,
+              );
+            } else {
+              codeExcerpts.push(
+                `--- FILE: ${relFile} (L${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines}, updated ${readRes.age}) ---\n${readRes.numberedContent.slice(0, charCap)}`,
+              );
+            }
           }
         }
 
         sections.push(
+          ...(targetFileContents.length > 0
+            ? [
+                '\n=== FULL MENTIONED TARGET FILE(S) (USE EXACT VERBATIM LINES FOR patch_project_file) ===',
+                targetFileContents.join('\n\n'),
+              ]
+            : []),
           '\n=== PROJECT DOCTOR CODE & TIMESTAMP AUDIT ===',
           searchRes.markdown,
           ...(keyFileListLines.length > 0
@@ -1459,7 +1503,7 @@ export class GeminiLiveService {
       }
 
       return {
-        localDoctorContext: sections.join('\n').slice(0, 20_000),
+        localDoctorContext: sections.join('\n').slice(0, 28_000),
         scanArtifactMeta,
       };
     } catch (err) {
@@ -1485,7 +1529,7 @@ export class GeminiLiveService {
     this.keyManager.notifyOpenRouterFallback('Gemini quota cooldown');
 
     const patchToolGuidance =
-      'When the user asks to edit, add, append, or fix a project file, emit ONE valid JSON tool block (and brief explanation) in this exact schema so Ricky automatically opens the Shadow-Audited Before/After diff and Confirm/Cancel bar: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact old text if replace>", "replacement": "<new or appended text>", "summary": "<short summary>"}.';
+      'When the user asks to edit, add, append, or fix a project file, emit ONE valid JSON tool block in this exact schema so Ricky automatically opens the Shadow-Audited Before/After diff and Confirm/Cancel bar: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact verbatim lines copied from the file without line-number prefixes>", "replacement": "<new or appended text>", "summary": "<short summary>"}. NEVER claim the patch has already been applied — ask the user to review the Shadow-Audited diff and click Confirm.';
 
     const systemPrompt = [
       'You are Ricky, a concise, helpful multilingual desktop AI companion running locally on Windows 11.',
@@ -1593,12 +1637,12 @@ export class GeminiLiveService {
     const timer = setTimeout(() => controller.abort(), 24_000);
 
     const patchToolGuidance =
-      'When asked to edit, add, append, or fix a file, emit ONE JSON tool block: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<old text if replace>", "replacement": "<new or appended text>", "summary": "<short summary>"}.';
+      'When asked to edit, add, append, or fix a file, emit ONE JSON tool block: {"tool": "patch_project_file", "filePath": "<path>", "operation": "append" | "replace" | "overwrite", "target": "<exact verbatim lines without line-number prefixes>", "replacement": "<new or appended text>", "summary": "<short summary>"}. Never claim the patch is already applied; tell the user to review the diff and click Confirm.';
 
     const prompt = [
       `You are Ricky, a concise multilingual desktop AI assistant. ${langLock.directive}`,
       patchToolGuidance,
-      localDoctorContext ? `\n${localDoctorContext.slice(0, 12_000)}` : '',
+      localDoctorContext ? `\n${localDoctorContext.slice(0, 18_000)}` : '',
       `\nUser: ${userText}\nRicky:`,
     ]
       .filter(Boolean)
