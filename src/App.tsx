@@ -718,7 +718,38 @@ export function App() {
           )}
 
           {(micWarning || latestCaption) && (
-            <div className="subtle-caption" aria-live="polite">
+            <div
+              className="subtle-caption"
+              aria-live="polite"
+              style={
+                !micWarning && latestCaption?.role === 'ricky' && latestCaption.text.length > 100
+                  ? { cursor: 'pointer' }
+                  : undefined
+              }
+              title={
+                !micWarning && latestCaption?.role === 'ricky' && latestCaption.text.length > 100
+                  ? 'Click to read full response in Artifact Panel'
+                  : undefined
+              }
+              onClick={() => {
+                if (
+                  !micWarning &&
+                  latestCaption &&
+                  latestCaption.role === 'ricky' &&
+                  latestCaption.text.length > 100
+                ) {
+                  setArtifact({
+                    kind: 'markdown',
+                    id: `caption-full-${Date.now()}`,
+                    title: 'Ricky Response',
+                    subtitle: 'Full response',
+                    markdown: latestCaption.text,
+                    updatedAt: latestCaption.timestamp,
+                  });
+                  setShowArtifacts(true);
+                }
+              }}
+            >
               {micWarning ? (
                 <span className="caption-warn">{micWarning}</span>
               ) : latestCaption ? (

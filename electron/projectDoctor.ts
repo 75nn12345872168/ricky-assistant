@@ -1906,8 +1906,8 @@ try {
 } catch {}
 
 [PSCustomObject]@{
-  tasks = $tasksOut | Select-Object -First 25
-  processes = $procsOut | Select-Object -First 20
+  tasks = if ($tasksOut.Count -gt 0) { @($tasksOut | Select-Object -First 25) } else { @() }
+  processes = if ($procsOut.Count -gt 0) { @($procsOut | Select-Object -First 20) } else { @() }
 } | ConvertTo-Json -Compress -Depth 4
 `.trim();
 
@@ -1923,19 +1923,28 @@ try {
         ? (JSON.parse(trimmed) as { tasks?: unknown; processes?: unknown })
         : {};
 
-      const rawTasks = Array.isArray(parsed.tasks)
-        ? parsed.tasks
-        : parsed.tasks
-          ? [parsed.tasks]
-          : [];
-      const rawProcs = Array.isArray(parsed.processes)
-        ? parsed.processes
-        : parsed.processes
-          ? [parsed.processes]
-          : [];
+      const extractPsArray = (val: unknown): unknown[] => {
+        if (!val) return [];
+        if (Array.isArray(val)) return val;
+        if (typeof val === 'object' && Array.isArray((val as { value?: unknown }).value)) {
+          return (val as { value: unknown[] }).value;
+        }
+        return [val];
+      };
+
+      const rawTasks = extractPsArray(parsed.tasks);
+      const rawProcs = extractPsArray(parsed.processes);
 
       const tasks: ScheduledTaskInfo[] = rawTasks
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(
+              item &&
+                typeof item === 'object' &&
+                typeof (item as Record<string, unknown>).taskName === 'string' &&
+                String((item as Record<string, unknown>).taskName).trim().length > 0,
+            ),
+        )
         .map((r) => {
           const state = String(r.state ?? 'Unknown');
           const lastTaskResult = Number(r.lastTaskResult ?? 0);
@@ -1973,7 +1982,16 @@ try {
         });
 
       const processes: RunningProjectProcess[] = rawProcs
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(
+              item &&
+                typeof item === 'object' &&
+                Number((item as Record<string, unknown>).pid ?? 0) > 0 &&
+                typeof (item as Record<string, unknown>).name === 'string' &&
+                String((item as Record<string, unknown>).name).trim().length > 0,
+            ),
+        )
         .map((r) => ({
           pid: Number(r.pid ?? 0),
           name: String(r.name ?? ''),

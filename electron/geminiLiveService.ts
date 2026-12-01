@@ -1073,6 +1073,7 @@ export class GeminiLiveService {
     // If this is a project inspection/fix prompt, run locateProject + searchProject locally FIRST
     // and inject real disk evidence so OpenRouter never claims "no system access".
     let localDoctorContext = '';
+    let scanArtifactMeta: { title: string; subtitle: string; markdown: string } | null = null;
     if (isProjectInspectionPrompt(userText)) {
       try {
         const query = extractProjectQuery(userText);
@@ -1148,18 +1149,22 @@ export class GeminiLiveService {
             taskRes.markdown,
           );
 
-          this.callbacks.onArtifact({
-            kind: 'markdown',
-            id: `doctor-or-${Date.now()}`,
+          scanArtifactMeta = {
             title: `Project Doctor: ${located.bestMatch.name}`,
             subtitle: `${located.bestMatch.path} · ${searchRes.filesScanned} files · ${searchRes.backendFiles.length} backend · ${searchRes.workflowFiles.length} workflows · ${taskRes.tasks.length} tasks`,
             markdown: `${located.markdown}\n\n---\n\n${searchRes.markdown}\n\n---\n\n${taskRes.markdown}`,
+          };
+
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `doctor-or-${Date.now()}`,
+            title: scanArtifactMeta.title,
+            subtitle: scanArtifactMeta.subtitle,
+            markdown: scanArtifactMeta.markdown,
             updatedAt: now,
           });
         } else {
-          this.callbacks.onArtifact({
-            kind: 'markdown',
-            id: `doctor-or-locate-${Date.now()}`,
+          scanArtifactMeta = {
             title:
               located.webShortcuts.length > 0
                 ? `Web Shortcut (.url): ${located.webShortcuts[0].shortcutName}`
@@ -1169,6 +1174,14 @@ export class GeminiLiveService {
                 ? 'Browser .url shortcut (not a local code folder)'
                 : `Scanned ${located.shortcutsScanned} shortcuts`,
             markdown: located.markdown,
+          };
+
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `doctor-or-locate-${Date.now()}`,
+            title: scanArtifactMeta.title,
+            subtitle: scanArtifactMeta.subtitle,
+            markdown: scanArtifactMeta.markdown,
             updatedAt: now,
           });
         }
@@ -1239,6 +1252,29 @@ export class GeminiLiveService {
         ]);
         if (cleaned) {
           reply = cleaned;
+        }
+      }
+
+      // Surface full formatted diagnosis in the Artifact Panel so long reports are never truncated in the 2-line left caption
+      if (reply) {
+        if (scanArtifactMeta) {
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `doctor-diag-${Date.now()}`,
+            title: scanArtifactMeta.title,
+            subtitle: scanArtifactMeta.subtitle,
+            markdown: `${reply}\n\n---\n\n${scanArtifactMeta.markdown}`,
+            updatedAt: new Date().toISOString(),
+          });
+        } else if (reply.length > 240 || reply.includes('\n')) {
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `reply-or-${Date.now()}`,
+            title: 'Ricky Response',
+            subtitle: 'Full formatted response',
+            markdown: reply,
+            updatedAt: new Date().toISOString(),
+          });
         }
       }
 
@@ -1433,6 +1469,17 @@ export class GeminiLiveService {
           text: finalReply,
           timestamp: new Date().toISOString(),
         });
+
+        if (forceProjectDoctor && finalReply.length > 220 && !this.guardrailManager.hasPending()) {
+          this.callbacks.onArtifact({
+            kind: 'markdown',
+            id: `doctor-summary-${Date.now()}`,
+            title: 'Project Doctor Diagnosis',
+            subtitle: this.projectDoctor.getLastProjectPath() ?? 'Full analysis',
+            markdown: finalReply,
+            updatedAt: new Date().toISOString(),
+          });
+        }
       }
 
       this.callbacks.onTurnComplete();
