@@ -333,6 +333,45 @@ const DATA_EXTENSIONS = new Set([
   '.txt',
 ]);
 
+// Static configuration, dependency manifests, and reference fixtures that should NEVER
+// trigger false-positive "STALE data" alerts in searchProject or runStartupOpsPulse.
+const STATIC_CONFIG_EXACT_NAMES = new Set([
+  'requirements.txt',
+  'package.json',
+  'package-lock.json',
+  'dockerfile',
+  'manifest.json',
+  'composer.json',
+  'pyproject.toml',
+  'cargo.toml',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'poetry.lock',
+  'docker-compose.yml',
+  'docker-compose.yaml',
+  'vercel.json',
+  'netlify.toml',
+  '.eslintrc.json',
+  'eslintrc.json',
+  '.prettierrc.json',
+  'biome.json',
+  'renovate.json',
+]);
+
+const STATIC_REFERENCE_NAME_RE = /(?:ground_truth|schema|template|config)/i;
+const TSCONFIG_NAME_RE = /^tsconfig(?:\.[^.]+)?\.json$/i;
+
+export function isStaticConfigOrReferenceFile(
+  fileNameLower: string,
+  relPathLower = '',
+): boolean {
+  if (STATIC_CONFIG_EXACT_NAMES.has(fileNameLower)) return true;
+  if (TSCONFIG_NAME_RE.test(fileNameLower)) return true;
+  if (STATIC_REFERENCE_NAME_RE.test(fileNameLower)) return true;
+  if (relPathLower.startsWith('.github/workflows/')) return true;
+  return false;
+}
+
 // Arabic <-> English common app/project keyword bridges for cross-lingual matching
 const CROSS_LINGUAL_SYNONYMS: Array<[string, string[]]> = [
   ['ريكي', ['ricky', 'assistant']],
@@ -1572,10 +1611,7 @@ export class ProjectDoctor {
         const fileUpdatedAt = fileStat.mtime.toISOString();
         const fileAge = formatRelativeAge(fileStat.mtimeMs);
         const isDataFile =
-          DATA_EXTENSIONS.has(ext) &&
-          nameLower !== 'package-lock.json' &&
-          nameLower !== 'tsconfig.json' &&
-          nameLower !== 'tsconfig.electron.json';
+          DATA_EXTENSIONS.has(ext) && !isStaticConfigOrReferenceFile(nameLower, relLower);
 
         if (checkTimestamps && isDataFile) {
           const embedded = new Set<string>();
@@ -2038,6 +2074,26 @@ export class ProjectDoctor {
       ),
     );
 
+    if (process.platform === 'linux') {
+      return this.checkLinuxScheduledTasks({
+        projectPath,
+        rawQuery,
+        folderName,
+        needleTokens,
+        strictProjectRefs,
+      });
+    }
+
+    if (process.platform === 'darwin') {
+      return this.checkMacOSScheduledTasks({
+        projectPath,
+        rawQuery,
+        folderName,
+        needleTokens,
+        strictProjectRefs,
+      });
+    }
+
     const encodedNeedles = Buffer.from(JSON.stringify(needleTokens), 'utf8').toString('base64');
     const encodedStrictRefs = Buffer.from(JSON.stringify(strictProjectRefs), 'utf8').toString(
       'base64',
@@ -2314,6 +2370,338 @@ try {
         error: cleanSummary,
       };
     }
+  }
+
+  private async listPosixMatchingProcesses(
+    needleTokens: string[],
+    strictProjectRefs: string[],
+  ): Promise<RunningProjectProcess[]> {
+    const posixNoisy = new Set([
+      'chrome',
+      'chromium',
+      'firefox',
+      'safari',
+      'msedge',
+      'systemd',
+      'launchd',
+      'dbus-daemon',
+      'windowserver',
+      'finder',
+      'chatgpt',
+      'codex',
+      'protondrive',
+    ]);
+
+    try {
+      const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,comm=,args='], {
+        timeout: 6_000,
+        maxBuffer: 1024 * 1024,
+      });
+      const out: RunningProjectProcess[] = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const match = trimmed.match(/^(\d+)\s+(\S+)\s*(.*)$/);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const name = match[2];
+        const commandLine = (match[3] || '').slice(0, 240);
+        if (!pid || pid === process.pid) continue;
+
+        const lowerName = name.toLowerCase();
+        const lowerCmd = commandLine.toLowerCase();
+        const isNoisy =
+          posixNoisy.has(lowerName) || NOISY_PROCESS_NAMES.has(`${lowerName}.exe`);
+
+        let matched = false;
+        if (isNoisy) {
+          matched = strictProjectRefs.some((ref) => ref && lowerCmd.includes(ref));
+        } else if (strictProjectRefs.length > 0) {
+          const hay = `${lowerName} ${lowerCmd}`;
+          matched = strictProjectRefs.some((ref) => ref && hay.includes(ref));
+        } else if (needleTokens.length > 0) {
+          const hay = `${lowerName} ${lowerCmd}`;
+          matched = needleTokens.some((tok) => tok && hay.includes(tok));
+        }
+
+        if (matched) {
+          out.push({ pid, name, commandLine });
+          if (out.length >= 20) break;
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private formatCrossPlatformTaskReport(params: {
+    platformLabel: string;
+    sectionTitle: string;
+    emptyTasksText: string;
+    projectPath?: string;
+    rawQuery: string;
+    folderName: string;
+    tasks: ScheduledTaskInfo[];
+    processes: RunningProjectProcess[];
+  }): CheckScheduledTasksResult {
+    const {
+      platformLabel,
+      sectionTitle,
+      emptyTasksText,
+      projectPath,
+      rawQuery,
+      folderName,
+      tasks,
+      processes,
+    } = params;
+    const issuesFound = tasks.filter((t) => t.health !== 'healthy').length;
+
+    const mdLines: string[] = [
+      `## Task Scheduler & Process Sync (${platformLabel})${folderName ? `: ${folderName}` : ''}`,
+      ...(projectPath ? [`- **Project**: \`${projectPath}\``] : []),
+      `- **Matched Scheduled Jobs**: ${tasks.length} (${issuesFound} requiring attention)`,
+      `- **Matched Running Processes**: ${processes.length}`,
+      `\n### ${sectionTitle}`,
+    ];
+
+    if (tasks.length === 0) {
+      mdLines.push(`- ${emptyTasksText}`);
+    } else {
+      for (const t of tasks) {
+        const badge =
+          t.health === 'disabled'
+            ? '🔴 DISABLED'
+            : t.health === 'failing'
+              ? `🔴 FAILING (${t.lastTaskResultHex})`
+              : t.health === 'missed'
+                ? `🟡 MISSED (${t.missedRuns})`
+                : `🟢 ${t.state.toUpperCase()}`;
+        mdLines.push(`- ${badge} **${t.taskName}** (\`${t.taskPath}\`)`);
+        if (t.execute) {
+          mdLines.push(`  - Action: \`${t.execute}\``);
+        }
+        if (t.description) {
+          mdLines.push(`  - Details: ${t.description}`);
+        }
+      }
+    }
+
+    mdLines.push('\n### Running Processes');
+    if (processes.length === 0) {
+      mdLines.push('- No matching background processes currently running.');
+    } else {
+      for (const p of processes) {
+        mdLines.push(
+          `- \`PID ${p.pid}\` **${p.name}**${p.commandLine ? ` — \`${p.commandLine}\`` : ''}`,
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      query: rawQuery || folderName || 'all',
+      projectPath,
+      tasks,
+      processes,
+      issuesFound,
+      markdown: mdLines.join('\n'),
+    };
+  }
+
+  private async checkLinuxScheduledTasks(params: {
+    projectPath?: string;
+    rawQuery: string;
+    folderName: string;
+    needleTokens: string[];
+    strictProjectRefs: string[];
+  }): Promise<CheckScheduledTasksResult> {
+    const { projectPath, rawQuery, folderName, needleTokens, strictProjectRefs } = params;
+    const tasks: ScheduledTaskInfo[] = [];
+
+    const matchesNeedles = (haystack: string): boolean => {
+      if (needleTokens.length === 0) return true;
+      const lower = haystack.toLowerCase();
+      return needleTokens.some((tok) => tok && lower.includes(tok));
+    };
+
+    // 1. Inspect user crontab (`crontab -l`)
+    try {
+      const { stdout } = await execFileAsync('crontab', ['-l'], {
+        timeout: 6_000,
+        maxBuffer: 512 * 1024,
+      });
+      let cronIdx = 0;
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#') || /^[A-Z_][A-Z0-9_]*=/.test(line)) continue;
+        if (!matchesNeedles(line)) continue;
+
+        cronIdx += 1;
+        const parts = line.split(/\s+/);
+        const isMacro = parts[0]?.startsWith('@');
+        const schedule = isMacro ? parts[0] : parts.slice(0, 5).join(' ');
+        const command = (isMacro ? parts.slice(1) : parts.slice(5)).join(' ');
+        const shortCmd = basename((command.split(/\s+/)[0] || `cron-job-${cronIdx}`)).slice(0, 48);
+
+        tasks.push({
+          taskName: `cron:${shortCmd}#${cronIdx}`,
+          taskPath: 'crontab',
+          state: 'Enabled',
+          health: 'healthy',
+          lastRunTime: 'Managed by cron',
+          nextRunTime: schedule || 'Scheduled',
+          lastTaskResult: 0,
+          lastTaskResultHex: '0x0',
+          missedRuns: 0,
+          execute: command.slice(0, 220),
+          arguments: '',
+          workingDirectory: '',
+          description: `Schedule: ${schedule}`,
+        });
+        if (tasks.length >= 25) break;
+      }
+    } catch {
+      // No user crontab or crontab unavailable
+    }
+
+    // 2. Inspect systemd user services & timers (`systemctl --user list-units --type=service,timer`)
+    try {
+      const { stdout } = await execFileAsync(
+        'systemctl',
+        ['--user', 'list-units', '--type=service,timer', '--all', '--no-pager', '--no-legend'],
+        { timeout: 6_000, maxBuffer: 512 * 1024 },
+      );
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim().replace(/^[●*]\s*/, '');
+        if (!line) continue;
+        const match = line.match(/^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$/);
+        if (!match) continue;
+        const [, unit, _load, active, sub, description] = match;
+        const hay = `${unit} ${description}`;
+        if (!matchesNeedles(hay)) continue;
+
+        const isFailed = active.toLowerCase() === 'failed' || sub.toLowerCase() === 'failed';
+        const isInactive = active.toLowerCase() === 'inactive' && sub.toLowerCase() === 'dead';
+        const health: ScheduledTaskInfo['health'] = isFailed
+          ? 'failing'
+          : isInactive && needleTokens.length > 0
+            ? 'disabled'
+            : 'healthy';
+
+        // In broad Ops Pulse scans (no query), surface only failing units or timers to avoid OS noise
+        if (needleTokens.length === 0 && !isFailed && !unit.endsWith('.timer')) {
+          continue;
+        }
+
+        tasks.push({
+          taskName: unit,
+          taskPath: 'systemd --user',
+          state: `${active} (${sub})`,
+          health,
+          lastRunTime: 'systemd managed',
+          nextRunTime: unit.endsWith('.timer') ? 'Timer active' : 'On demand',
+          lastTaskResult: isFailed ? 1 : 0,
+          lastTaskResultHex: isFailed ? '0x1' : '0x0',
+          missedRuns: 0,
+          execute: unit,
+          arguments: '',
+          workingDirectory: '',
+          description: description.trim(),
+        });
+        if (tasks.length >= 25) break;
+      }
+    } catch {
+      // systemd --user not running in this environment (e.g., container / headless Linux)
+    }
+
+    const processes = await this.listPosixMatchingProcesses(needleTokens, strictProjectRefs);
+    return this.formatCrossPlatformTaskReport({
+      platformLabel: 'Linux',
+      sectionTitle: 'Cron & systemd User Units',
+      emptyTasksText: 'No matching crontab entries or systemd user services/timers found.',
+      projectPath,
+      rawQuery,
+      folderName,
+      tasks,
+      processes,
+    });
+  }
+
+  private async checkMacOSScheduledTasks(params: {
+    projectPath?: string;
+    rawQuery: string;
+    folderName: string;
+    needleTokens: string[];
+    strictProjectRefs: string[];
+  }): Promise<CheckScheduledTasksResult> {
+    const { projectPath, rawQuery, folderName, needleTokens, strictProjectRefs } = params;
+    const tasks: ScheduledTaskInfo[] = [];
+
+    const matchesNeedles = (haystack: string): boolean => {
+      if (needleTokens.length === 0) return true;
+      const lower = haystack.toLowerCase();
+      return needleTokens.some((tok) => tok && lower.includes(tok));
+    };
+
+    // Inspect macOS launchd user jobs (`launchctl list`)
+    try {
+      const { stdout } = await execFileAsync('launchctl', ['list'], {
+        timeout: 6_000,
+        maxBuffer: 512 * 1024,
+      });
+      const lines = stdout.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || (i === 0 && /^PID\s+Status\s+Label/i.test(line))) continue;
+        const parts = line.split(/\s+/);
+        if (parts.length < 3) continue;
+        const [pidRaw, statusRaw, ...labelParts] = parts;
+        const label = labelParts.join(' ');
+        if (!label) continue;
+
+        // Skip built-in Apple daemons unless explicitly matched by project needles
+        if (needleTokens.length === 0 && label.startsWith('com.apple.')) continue;
+        if (!matchesNeedles(label)) continue;
+
+        const statusNum = Number.parseInt(statusRaw, 10);
+        const exitStatus = Number.isFinite(statusNum) ? statusNum : 0;
+        const unsignedRes = exitStatus >>> 0;
+        const isFailing = exitStatus !== 0;
+        const isRunning = pidRaw !== '-' && /^\d+$/.test(pidRaw);
+
+        tasks.push({
+          taskName: label,
+          taskPath: 'launchctl',
+          state: isRunning ? `Running (PID ${pidRaw})` : 'Loaded',
+          health: isFailing ? 'failing' : 'healthy',
+          lastRunTime: 'launchd managed',
+          nextRunTime: isRunning ? 'Active' : 'Scheduled',
+          lastTaskResult: exitStatus,
+          lastTaskResultHex: `0x${unsignedRes.toString(16).toUpperCase()}`,
+          missedRuns: 0,
+          execute: label,
+          arguments: '',
+          workingDirectory: '',
+          description: isFailing ? `Last exit status: ${exitStatus}` : 'Healthy launchd agent',
+        });
+        if (tasks.length >= 25) break;
+      }
+    } catch {
+      // launchctl unavailable
+    }
+
+    const processes = await this.listPosixMatchingProcesses(needleTokens, strictProjectRefs);
+    return this.formatCrossPlatformTaskReport({
+      platformLabel: 'macOS',
+      sectionTitle: 'launchd Agents & Jobs',
+      emptyTasksText: 'No matching launchd user agents or jobs found.',
+      projectPath,
+      rawQuery,
+      folderName,
+      tasks,
+      processes,
+    });
   }
 
   public async executeScheduledTaskAction(params: {
@@ -2666,8 +3054,8 @@ try {
   }
 
   /**
-   * Proactive Startup Ops Pulse: silently audits discovered local projects for stale data
-   * and checks Windows Task Scheduler for disabled or failing jobs.
+   * Proactive Startup Ops Pulse: silently audits discovered local projects for stale runtime data
+   * and checks scheduled jobs across Windows (Task Scheduler), Linux (cron/systemd), and macOS (launchctl).
    */
   public async runStartupOpsPulse(): Promise<OpsPulseSummary> {
     const { dirs, searchedRoots } = await this.discoverCandidateDirs();
@@ -2688,7 +3076,11 @@ try {
         checkTimestamps: true,
         maxResults: 5,
       });
-      const staleItems = audit.dataTimestamps.filter((d) => d.staleLevel === 'stale');
+      const staleItems = audit.dataTimestamps.filter(
+        (d) =>
+          d.staleLevel === 'stale' &&
+          !isStaticConfigOrReferenceFile(basename(d.file).toLowerCase(), d.file.toLowerCase()),
+      );
       if (staleItems.length > 0) {
         staleProjects.push({
           name: basename(dir),
@@ -2700,9 +3092,13 @@ try {
       }
     }
 
-    // Check non-system scheduled tasks for disabled/failing jobs
+    // Check non-system scheduled tasks/jobs across Windows, Linux, and macOS
     let failingTasks: OpsPulseSummary['failingTasks'] = [];
-    if (process.platform === 'win32') {
+    if (
+      process.platform === 'win32' ||
+      process.platform === 'linux' ||
+      process.platform === 'darwin'
+    ) {
       const taskAudit = await this.checkScheduledTasks({ query: '' });
       failingTasks = taskAudit.tasks
         .filter((t) => t.health === 'disabled' || t.health === 'failing')

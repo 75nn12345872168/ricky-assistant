@@ -1,6 +1,108 @@
 # Ricky — Global-First Autonomous Project OS
 
-**Ricky** is a lightweight, Jarvis-inspired desktop AI voice companion and **Autonomous Project OS** built with **Electron, React, Vite, and TypeScript**. Designed for low-latency full-duplex voice conversation (Google Gemini Multimodal Live API) paired with a clean 50/50 split workspace, Ricky doesn't just chat—it continuously monitors your local projects, diagnoses stale data and failing scheduled jobs, audits code patches with a secondary AI brain, applies changes with automatic backups, and self-heals via closed-loop verification and rollback.
+[![CI](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/75nn12345872168/ricky-assistant/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Electron](https://img.shields.io/badge/Electron-35-47848F?logo=electron&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)
+![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+
+**Ricky** is a lightweight, Jarvis-inspired desktop AI voice companion and **Autonomous Project OS** built with **Electron, React, Vite, and TypeScript**. Designed for low-latency full-duplex voice conversation (Google Gemini Multimodal Live API) paired with a clean 50/50 split workspace, Ricky doesn't just chat—it continuously audits your local projects, detects stale runtime data and failing scheduled jobs across Windows, Linux, and macOS, reviews code patches with an independent Shadow Auditor, applies edits with automatic backups, and self-heals via closed-loop verification and rollback.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph UI["Renderer Process (React 19 + Vite · 50/50 Split & Mini-HUD)"]
+        Face["Animated SVG Face (60fps Lip-Sync · 5 Moods · 7 Themes)"]
+        Voice["VoiceEngine (16kHz AudioWorklet Mic + 24kHz PCM Playback + Barge-in)"]
+        Artifacts["Artifact Panel (Diffs · Mermaid · Studio · Search · Notes · History)"]
+        PulseHUD["Startup Ops Pulse Pill & Settings Modal"]
+        GuardBanner["3-Tier Guardrails Banner (Confirm / Cancel · Voice & Text)"]
+    end
+
+    subgraph Main["Electron Main Process (Sandboxed IPC · Keys Never Leave Main)"]
+        LiveSvc["GeminiLiveService (Live WebSocket + Inline JSON Tool Interceptor)"]
+        KeyMgr["KeyManager (Multi-Key 60s 429 Rotation)"]
+        Doctor["ProjectDoctor (Smart Stale Audit · Patch · Verify & Rollback)"]
+        Shadow["Dual-Brain Shadow Auditor"]
+        Guard["3-Tier Safety Guardrails"]
+        Mem["SQLite MemoryStore (sql.js · Facts & Artifact History)"]
+    end
+
+    subgraph Brains["AI Providers (Zero-Config via Settings)"]
+        Gemini["Gemini Live & Flash (Google AI Studio)"]
+        OpenRouter["OpenRouter Free Fallback"]
+        Ollama["Local Ollama (qwen2.5-coder:3b)"]
+    end
+
+    subgraph OS["Cross-Platform Local OS"]
+        WinJobs["Windows Task Scheduler & Win32_Process"]
+        LinuxJobs["Linux crontab & systemd --user"]
+        MacJobs["macOS launchctl & ps"]
+        FS["Local Projects & .ricky_backups/"]
+    end
+
+    UI <-->|"contextBridge IPC"| Main
+    LiveSvc --> KeyMgr
+    KeyMgr --> Gemini
+    KeyMgr --> OpenRouter
+    LiveSvc --> Ollama
+    LiveSvc --> Doctor
+    LiveSvc --> Mem
+    Doctor --> Shadow
+    Shadow --> Ollama
+    Shadow --> Gemini
+    Doctor --> Guard
+    Guard --> GuardBanner
+    Doctor --> WinJobs
+    Doctor --> LinuxJobs
+    Doctor --> MacJobs
+    Doctor --> FS
+```
+
+---
+
+## Screenshots & Demo Showcase
+
+### 50/50 Split Workspace & Autonomous Project Doctor
+
+```text
+┌─────────────────────────────────────────┬───────────────────────────────────────────────────┐
+│ ● RICKY / Live  [Mini-HUD] [Settings]   │ MARKDOWN   Project Doctor: agriculture-audit      │
+│ [⚡ Pulse: 0 stale · 0 jobs]            │ [Menu] [Notes] [Studio] [History] [+New] [Screen] │
+│                                         ├───────────────────────────────────────────────────┤
+│                                         │ ## Diagnosis & Code Audit                         │
+│                                         │ - Path: C:\Users\...\agriculture-audit            │
+│                 ●   ●                   │ - Key Subfolders: backend/ (6), workflows/ (2)    │
+│                  ───                    │ - Root Cause: missing `tenacity` in requirements  │
+│                                         │                                                   │
+│                                         │ ## Patch: requirements.txt  [✓ Shadow Audited]    │
+│                                         │  Before               │  After                    │
+│                                         │  4 | fastapi          │  4 | fastapi              │
+│  ┌───────────────────────────────────┐  │  5 | uvicorn          │  5 | uvicorn              │
+│  │ 🛡 Confirmation Required          │  │                       │  6 | tenacity>=8.2.0      │
+│  │ Patch requirements.txt · Backup   │  │                                                   │
+│  │ [Confirm · تأكيد] [Cancel · إلغاء]│  │ Backup → .ricky_backups/requirements.txt.*.bak    │
+│  └───────────────────────────────────┘  │                                                   │
+│  [Connect] [Mute] [Artifacts] [CompUse] │                                                   │
+│  [ Type a command in any language...  ] │                                                   │
+└─────────────────────────────────────────┴───────────────────────────────────────────────────┘
+```
+
+### Try These Workflows Immediately
+
+| Scenario | Example Voice / Text Prompt | What Ricky Does |
+| :--- | :--- | :--- |
+| **Project Diagnosis (EN / AR)** | *"Inspect `C:\path\to\my-app` and tell me why data stopped updating"* / *"افحص مشروعي وشوف ليه البيانات متوقفة"* | Locates exact folder, scans `backend/` & `.github/workflows/`, audits runtime data timestamps, checks scheduled jobs, and surfaces root causes in the Artifact Panel. |
+| **Shadow-Audited Patching** | *"Add `tenacity>=8.2.0` to `backend/requirements.txt`"* | Audits the diff via local Ollama (`qwen2.5-coder:3b`) or fast fallback, renders Before/After diff with a **Shadow Audited** badge, backs up to `.ricky_backups/`, and waits for Confirm/Cancel. |
+| **Closed-Loop Verification** | *"Verify the project run and check if data is fresh"* | Executes the project's entry/sync script, verifies `STALE → FRESH` transitions, and **auto-rolls back** from `.ricky_backups/` on non-zero exit. |
+| **Floating Mini-HUD** | *"Mini mode"* / *"الوضع المصغر"* | Shrinks to a `320×140` Always-on-Top frameless pill in the bottom-right corner with live lip-sync and one-click expand. |
+| **Mermaid & Image Studio** | *"Draw a sequence diagram for OAuth"* / *"Generate a YouTube thumbnail"* | Renders sanitized Mermaid diagrams or generates numbered thumbnails (`#1`, `#2`, ...) via Gemini Image + Pollinations.ai fallback. |
+
+> *Want to add real desktop screenshots? Drop PNGs into `docs/screenshots/` and link them right here.*
 
 ---
 
@@ -9,15 +111,18 @@
 ### 1. Autonomous Project OS ("Project Doctor")
 Ricky discovers and diagnoses projects anywhere on your machine using dynamic cross-platform scanning (`os.homedir()`, `Desktop`, `projects`, `dev`, `code`, `workspace`, `.gemini/antigravity/scratch`, and `.lnk` / `.url` shortcuts)—with exact path priority and clear distinction between local code folders and `.url` browser links.
 - **`locate_project`**: Matches Arabic or English project names (or explicit directory paths) to local folders, key subfolders (`backend/`, `.github/workflows/`, `src/`), file timestamps, and `git status`.
-- **`search_project`**: Scans source, workflow, and data files (`JSON`, `CSV`, `SQLite`, `YAML`, logs) to surface code matches, error signals, and **FRESH / AGING / STALE** data timestamps.
+- **`search_project` with Smart Stale Filtering**: Scans source, workflow, and runtime data files (`JSON`, `CSV`, `SQLite`, `YAML`, logs) to surface code matches, error signals, and **FRESH / AGING / STALE** data timestamps—automatically excluding static manifests and reference fixtures (`requirements.txt`, `package.json`, `package-lock.json`, `tsconfig*.json`, `Dockerfile`, `manifest.json`, and `*ground_truth*` / `*schema*` / `*template*` / `*config*` files) to eliminate false-positive stale alerts.
 - **`read_project_file`**: Reads files with line numbers and modification ages while automatically redacting `.env` secrets.
-- **`check_scheduled_tasks`**: Inspects Windows Task Scheduler (`Get-ScheduledTask`) and running processes to detect disabled or failing sync jobs, with guardrail-protected task re-enable/run.
+- **`check_scheduled_tasks` (True Cross-Platform Job Auditing)**:
+  - **Windows**: Queries `Get-ScheduledTask` and `Win32_Process` via UTF-16LE Base64 `-EncodedCommand` while filtering out unrelated browser/system noise (`msedgewebview2.exe`, `svchost.exe`, etc.).
+  - **Linux**: Inspects user `crontab -l`, `systemctl --user list-units --type=service,timer`, and `ps`.
+  - **macOS**: Inspects `launchctl list` user agents/jobs and `ps`.
 
 ### 2. Proactive Startup Ops Pulse
 Shortly after launch, Ricky runs a silent background health audit across your local projects and scheduled background jobs:
 - Surfaces a compact clickable **Pulse** health indicator directly in the top-left HUD (`Pulse: N OK` or `Pulse: X stale · Y jobs`).
-- Alerts you in your language (Arabic, English, or French) if stale data or failed/disabled scheduled jobs are detected.
-- Clicking the Pulse pill opens a full diagnostic report in the Artifact Panel.
+- Alerts you in your language (Arabic, English, or French) if real runtime data is stale or scheduled jobs are disabled/failing.
+- Clicking the Pulse pill opens the full diagnostic report in the Artifact Panel.
 
 ### 3. Dual-Brain Shadow Auditor
 Before displaying any `patch_project_file` diff for approval, Ricky sends the proposed Before/After edit to an independent **Shadow Auditor**:
@@ -27,12 +132,12 @@ Before displaying any `patch_project_file` diff for approval, Ricky sends the pr
 
 Every diff card in the Artifact Panel displays a **"Shadow Audited"** (or **"Shadow Audit: Warning"**) badge alongside the auditor engine name and findings.
 
-### 4. Closed-Loop Self-Healing with Auto-Rollback
-- **`patch_project_file`**: Renders a Before/After diff card, waits for explicit user confirmation, automatically backs up the original file to `.ricky_backups/` before writing, and logs the diff to SQLite history.
-- **`verify_project_run`**: Runs the project's entry, sync, or build script, re-audits data timestamps to verify **`STALE → FRESH`** transitions, and **automatically rolls back from `.ricky_backups/`** if execution exits non-zero.
+### 4. Closed-Loop Self-Healing with Auto-Rollback & Inline Tool Interception
+- **`patch_project_file`**: Supports `replace`, `append`, and `overwrite` modes, auto-heals truncated JSON emitted by text/offline models (OpenRouter & Ollama) via an Inline JSON Tool Interceptor, renders a Before/After diff card, backs up the original file to `.ricky_backups/`, and waits for explicit user confirmation.
+- **`verify_project_run`**: Runs the project's entry, sync, or build script, re-audits runtime data timestamps to verify **`STALE → FRESH`** transitions, and **automatically rolls back from `.ricky_backups/`** if execution exits non-zero.
 
 ### 5. 3-Tier Safety Guardrails
-All PowerShell, file-write, and Task Scheduler operations pass through `electron/guardrails.ts`:
+All shell, file-write, and scheduled-task operations pass through `electron/guardrails.ts`:
 - **Tier 1 (`allow`)**: Read-only tools and safe queries execute immediately.
 - **Tier 2 (`confirm`)**: Sensitive commands (`Remove-Item`, `rm`, `del`, `Stop-Process`, `reg`, `Set-Content`, file patches, Task Scheduler actions) pause and display a **Confirm / Cancel** UI banner—accepting mouse clicks or voice/text **`"confirm"` / `"تأكيد"`** and **`"cancel"` / `"إلغاء"`**.
 - **Tier 3 (`blocked`)**: Catastrophic commands (`Remove-Item -Recurse`, `rm -rf`, `Format-Volume`, `diskpart`, `shutdown`, `reg delete`, `-EncodedCommand`) are hard-blocked.
@@ -41,7 +146,6 @@ All PowerShell, file-write, and Task Scheduler operations pass through `electron
 - **Gemini Multimodal Live API**: Real-time bidirectional 16kHz PCM mic input & 24kHz PCM audio output with automatic barge-in (interruptibility) and 60fps amplitude-driven lip-sync.
 - **Minimalist Animated Face**: Eyes and mouth only—natural blinking, organic gaze, 5 moods (`neutral`, `happy`, `thinking`, `angry`, `focused`), and 7 subtle dark background tints.
 - **Strict Language Lock + RTL**: Automatically mirrors Arabic, English, or French across voice, text, web search, diagrams, and notes (preventing Persian/Urdu/French drift inside Arabic replies), with native `dir="auto"` RTL Markdown rendering.
-- **Floating Mini-HUD**: One-click (or voice *"mini mode"* / *"expand window"*) toggle to a `320×140` Always-on-Top floating pill in the bottom-right corner.
 - **Built-in Free Tools**:
   - **Free Web Search** (`web_search`) via Gemini Google Search Grounding (clean prose + clickable sources).
   - **Mermaid Diagram Generator** (`render_mermaid`) with automatic Unicode/special-character syntax sanitization and 3-stage silent fallback.
@@ -58,7 +162,7 @@ No manual `.env` editing required—click **Settings** in the top-left HUD (or u
 ## Quick Start
 
 ### Prerequisites
-- **Node.js 20+** (Windows 11 recommended; cross-platform scanning supported)
+- **Node.js 20+** (Windows 11, Linux, or macOS)
 - A free **Google AI Studio API Key** ([get one here](https://aistudio.google.com/apikey)) — or a local **Ollama** instance (`http://localhost:11434`)
 
 ### Install & Run
@@ -88,11 +192,12 @@ On Windows 11, you can also double-click `Launch_Ricky.bat` to start Ricky clean
 
 ```text
 ricky-assistant/
+├── .github/workflows/ci.yml  # GitHub Actions CI (npm ci, typecheck, build)
 ├── electron/
 │   ├── main.ts               # Electron main process, Mini-HUD, IPC, Startup Ops Pulse
 │   ├── preload.ts            # Sandboxed contextBridge API
-│   ├── geminiLiveService.ts  # Gemini Live WebSocket + text/OpenRouter/Ollama fallbacks & tools
-│   ├── projectDoctor.ts      # Cross-platform project discovery, Task Scheduler, patching & verification
+│   ├── geminiLiveService.ts  # Gemini Live WebSocket + OpenRouter/Ollama + Inline Tool Interceptor
+│   ├── projectDoctor.ts      # Cross-platform project discovery, Smart Stale Audit, Jobs & Patching
 │   ├── shadowAuditor.ts      # Dual-Brain Shadow Auditor (Ollama → Flash/OpenRouter → Static)
 │   ├── guardrails.ts         # 3-tier safety engine & bilingual Confirm/Cancel manager
 │   ├── windowsControl.ts     # Screen vision, Desktop wildcard shell.openPath, safe PS & Unicode typing
@@ -113,6 +218,7 @@ ricky-assistant/
 │   ├── audio/voiceEngine.ts  # 16kHz PCM AudioWorklet capture + 24kHz gapless playback + barge-in
 │   └── utils/mermaidSanitizer.ts
 ├── Launch_Ricky.bat          # Standalone Windows 11 launcher
+├── LICENSE                   # MIT License
 └── .env.example              # Environment variable template
 ```
 
@@ -122,3 +228,8 @@ ricky-assistant/
 - All API keys stay strictly in the Electron main process (never exposed to the renderer; `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`).
 - `.env`, `/data` (SQLite memory), `/notes`, `/.ricky_backups`, and generated/reference images are strictly `.gitignore`d so personal data and secrets are never committed.
 - Sensitive system commands and file patches always require explicit user confirmation (UI click or voice/text `"confirm"` / `"تأكيد"`).
+
+---
+
+## License
+Distributed under the **MIT License**. See [LICENSE](LICENSE) for full details.
